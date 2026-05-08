@@ -1,7 +1,7 @@
+#pragma once
 #include "file_table_v2.h"
 #include "files.h"
 #include "fuse_high_level_ops_base.h"
-#include "logger.h"
 #include "myutils.h"
 #include "platform.h"
 #include "tags.h"
@@ -10,9 +10,9 @@
 
 #include <cstdint>
 #include <exception>
-#include <fruit/macro.h>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace securefs::full_format
 {
@@ -21,23 +21,14 @@ class RepoLocker
 public:
     static inline constexpr const char* kLockFileName = ".securefs.lock";
 
-    INJECT(RepoLocker(OSService& root, ANNOTATED(tReadOnly, bool) readonly)) : root_(root)
+    RepoLocker(std::shared_ptr<OSService> root, StrongType<bool, tReadOnly> readonly)
+        : root_(std::move(root))
     {
-        if (readonly)
+        if (readonly.get())
         {
             return;
         }
-        try
-        {
-            lock_stream_ = root_.open_file_stream(kLockFileName, O_RDONLY | O_CREAT | O_EXCL, 0644);
-        }
-        catch (const std::exception& e)
-        {
-            ERROR_LOG("Failed to acquire lock file %s. Perhaps another securefs process is holding "
-                      "the lock.",
-                      root_.norm_path_narrowed(kLockFileName));
-            throw;
-        }
+        check_lock_file();
     }
 
     ~RepoLocker()
@@ -47,28 +38,33 @@ public:
             return;
         }
         lock_stream_.reset();
-        root_.remove_file_nothrow(kLockFileName);
+        root_->remove_file_nothrow(kLockFileName);
     }
 
 private:
     DISABLE_COPY_MOVE(RepoLocker)
 
-    OSService& root_;
+    void check_lock_file();
+    std::shared_ptr<FileStream> open_lock_stream_checked();
+
+    std::shared_ptr<OSService> root_;
     std::shared_ptr<FileStream> lock_stream_;
 };
 class FuseHighLevelOps : public ::securefs::FuseHighLevelOpsBase
 {
 public:
-    INJECT(FuseHighLevelOps(OSService& root,
-                            FileTable& ft,
-                            RepoLocker& locker,
-                            const OwnerOverride& owner_override,
-                            ANNOTATED(tCaseInsensitive, bool) case_insensitive))
-        : root_(root)
-        , ft_(ft)
-        , locker_(locker)
+    FuseHighLevelOps(std::shared_ptr<OSService> root,
+                     std::shared_ptr<FileTable> ft,
+                     std::shared_ptr<RepoLocker> locker,
+                     const OwnerOverride& owner_override,
+                     StrongType<bool, tCaseInsensitive> case_insensitive,
+                     StrongType<bool, tEnableXattr> enable_xattr)
+        : root_(std::move(root))
+        , ft_(std::move(ft))
+        , locker_(std::move(locker))
         , owner_override_(owner_override)
-        , case_insensitive_(case_insensitive)
+        , case_insensitive_(case_insensitive.get())
+        , enable_xattr_(enable_xattr.get())
     {
     }
 
@@ -145,12 +141,19 @@ public:
                  fuse_file_info* info,
                  const fuse_context* ctx) override;
 
+    bool has_listxattr() const override { return enable_xattr_; }
+    bool has_getxattr() const override { return enable_xattr_; }
+    bool has_setxattr() const override { return enable_xattr_; }
+    bool has_removexattr() const override { return enable_xattr_; }
+
 private:
-    OSService& root_;
-    FileTable& ft_;
-    [[maybe_unused]] RepoLocker& locker_;    // We only needs this to construct and destruct.
+    std::shared_ptr<OSService> root_;
+    std::shared_ptr<FileTable> ft_;
+    [[maybe_unused]] std::shared_ptr<RepoLocker>
+        locker_;    // We only needs this to construct and destruct.
     OwnerOverride owner_override_;
     bool case_insensitive_;
+    bool enable_xattr_;
 
 private:
     struct OpenBaseResult
@@ -159,9 +162,15 @@ private:
         std::string_view last_component;
     };
 
+    std::optional<FilePtrHolder> generic_open(id_type parent_id,
+                                              FilePtrHolder holder,
+                                              absl::Span<const std::string_view> path,
+                                              int recursion_depth = 0);
+
     OpenBaseResult open_base(absl::string_view path);
     FilePtrHolder create(absl::string_view path, unsigned mode, int type, int uid, int gid);
-    std::optional<FilePtrHolder> open_all(absl::string_view path);
+    std::optional<FilePtrHolder> open_all(absl::string_view path,
+                                          bool resolve_last_symlink = false);
 
     FileBase* get_file(fuse_file_info* info)
     {

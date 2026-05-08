@@ -12,7 +12,7 @@ Mount an existing filesystem
 - **--keyfile**: An optional path to a key file to use in addition to or in place of password. *Unset by default.*
 - **--askpass**: When provided, ask for password even if a key file is used. password+keyfile provides even stronger security than one of them alone.. *This is a switch arg. Default: false.*
 - **-s** or **--single**: Single threaded mode. *This is a switch arg. Default: false.*
-- **-b** or **--background**: Run securefs in the background (currently no effect on Windows). *This is a switch arg. Default: false.*
+- **-b** or **--background**: Spawn a child process to mount in the background (also available on Windows). *This is a switch arg. Default: false.*
 - **-i** or **--insecure**: Disable all integrity verification (insecure mode). *This is a switch arg. Default: false.*
 - **-x** or **--noxattr**: Disable built-in xattr support. *This is a switch arg. Default: false.*
 - **-v** or **--verbose**: Logs more verbose messages. *This is a switch arg. Default: false.*
@@ -29,6 +29,8 @@ Mount an existing filesystem
 - **--plain-text-names**: When enabled, securefs does not encrypt or decrypt file names. Use it at your own risk. No effect on full format.. *This is a switch arg. Default: false.*
 - **--uid-override**: Forces every file to be owned by this uid in the virtual filesystem. If the value is -1, then no override is in place. *Default: -1.*
 - **--gid-override**: Forces every file to be owned by this gid in the virtual filesystem. If the value is -1, then no override is in place. *Default: -1.*
+- **--allow-sensitive-logging**: Allow sensitive information in logs. *This is a switch arg. Default: false.*
+- **--max-idle-seconds**: Maximum idle time before the filesystem is unmounted automatically. Default is 0 (no auto unmount).. *Default: 0.*
 ## create (short name: c)
 Create a new filesystem
 
@@ -45,6 +47,7 @@ Create a new filesystem
 - **--block-size**: Block size for files (ignored for fs format 1). *Default: 4096.*
 - **--max-padding**: Maximum number of padding (the unit is byte) to add to all files in order to obfuscate their sizes. Each file has a different padding. Enabling this has a large performance cost.. *Default: 0.*
 - **--long-name-threshold**: (For lite format only) when the filename component exceeds this length, it will be stored encrypted in a SQLite database.. *Default: 128.*
+- **--long-name-suffix**: (For lite format only) The suffix to append to the encrypted names to indicate its real name is in DB.. *Default: .ll.*
 - **--case**: Either sensitive or insensitive. Changes how full format stores its filenames. Not applicable to lite format.. *Default: sensitive.*
 - **--uninorm**: Either sensitive or insensitive. Changes how full format stores its filenames. Not applicable to lite format.. *Default: sensitive.*
 ## chpass
@@ -84,6 +87,15 @@ Migrate a lite format repository without long name support.
 - **--argon2-t**: The time cost for argon2 algorithm. *Default: 30.*
 - **--argon2-m**: The memory cost for argon2 algorithm (in terms of KiB). *Default: 262144.*
 - **--argon2-p**: The parallelism for argon2 algorithm. *Default: 4.*
+- **--long-name-suffix**: (For lite format only) The suffix to append to the encrypted names to indicate its real name is in DB.. *Default: .ll.*
+## ismount
+Check if the given path is a securefs mount point
+
+- **mount_point**: (*positional*) (required)  Mount point to check
+## unmount (short name: u)
+Unmount the given securefs mount point
+
+- **mount_point**: (*positional*) (required)  Mount point to unmount
 ## doc
 Display the full help message of all commands in markdown format
 

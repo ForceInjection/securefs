@@ -3,10 +3,16 @@
 #include "myutils.h"
 #include "platform.h"
 
+#include <cerrno>
+#include <cstdint>
 #include <stdio.h>
 
 #ifdef _WIN32
 #include <Windows.h>
+#include <corecrt_io.h>
+#include <errhandlingapi.h>
+#include <fcntl.h>
+#include <io.h>
 #include <time.h>
 
 static void flockfile(FILE* fp) { _lock_file(fp); }
@@ -23,6 +29,25 @@ static const void* current_thread_id(void) { return (void*)(pthread_self()); }
 
 namespace securefs
 {
+const char* stringify(LoggingLevel lvl)
+{
+    switch (lvl)
+    {
+    case LoggingLevel::kLogTrace:
+        return "Trace";
+    case LoggingLevel::kLogVerbose:
+        return "Verbose";
+    case LoggingLevel::kLogInfo:
+        return "Info";
+    case LoggingLevel::kLogWarning:
+        return "Warning";
+    case LoggingLevel::kLogError:
+        return "Error";
+    }
+    // This part should ideally not be reached if all enum values are handled.
+    return "UNKNOWN";
+}
+
 Logger::Logger(FILE* fp, bool close_on_exit)
     : m_level(LoggingLevel::kLogInfo), m_fp(fp), m_close_on_exit(close_on_exit)
 {
@@ -106,9 +131,12 @@ Logger::~Logger()
         fclose(m_fp);
 }
 
-Logger* Logger::create_stderr_logger() { return new Logger(stderr, false); }
+std::unique_ptr<Logger> Logger::create_stderr_logger()
+{
+    return std::unique_ptr<Logger>{new Logger(stderr, false)};
+}
 
-Logger* Logger::create_file_logger(const std::string& path)
+std::unique_ptr<Logger> Logger::create_file_logger(const std::string& path)
 {
 #ifdef _WIN32
     FILE* fp = _wfopen(widen_string(path).c_str(), L"a");
@@ -117,8 +145,66 @@ Logger* Logger::create_file_logger(const std::string& path)
 #endif
     if (!fp)
         THROW_POSIX_EXCEPTION(errno, path);
-    return new Logger(fp, true);
+#ifdef _WIN32
+    int fd = _fileno(fp);
+    if (fd < 0)
+    {
+        THROW_POSIX_EXCEPTION(errno, "_fileno");
+    }
+    auto fileHandle = (HANDLE)_get_osfhandle(fd);
+    if (fileHandle == INVALID_HANDLE_VALUE)
+    {
+        throw_windows_exception(L"_get_osfhandle");
+    }
+    // Make sure a forked child can open the same logger.
+    if (!SetHandleInformation(fileHandle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+    {
+        throw_windows_exception(L"SetHandleInformation");
+    }
+#endif
+    return std::unique_ptr<Logger>{new Logger(fp, true)};
 }
 
-Logger* global_logger = Logger::create_stderr_logger();
+std::unique_ptr<Logger> Logger::create_logger_from_native_handle(int64_t native_handle)
+{
+#ifdef _WIN32
+    int fd = _open_osfhandle(native_handle, _O_APPEND);
+    if (fd < 0)
+    {
+        THROW_POSIX_EXCEPTION(errno, "_open_osfhandle");
+    }
+    auto fp = _fdopen(fd, "a");
+    if (!fp)
+    {
+        THROW_POSIX_EXCEPTION(errno, "_fdopen");
+    }
+#else
+    auto fp = fdopen(static_cast<int>(native_handle), "a");
+    if (!fp)
+    {
+        THROW_POSIX_EXCEPTION(errno, "fdopen");
+    }
+#endif
+    return std::unique_ptr<Logger>{new Logger(fp, true)};
+}
+int64_t Logger::get_native_handle() const
+{
+#ifdef _WIN32
+    int fd = _fileno(m_fp);
+    if (fd < 0)
+    {
+        THROW_POSIX_EXCEPTION(errno, "_fileno");
+    }
+    auto fileHandle = (HANDLE)_get_osfhandle(fd);
+    if (fileHandle == INVALID_HANDLE_VALUE)
+    {
+        throw_windows_exception(L"_get_osfhandle");
+    }
+    return reinterpret_cast<int64_t>(fileHandle);
+#else
+    return fileno(m_fp);
+#endif
+}
+
+std::unique_ptr<Logger> global_logger = Logger::create_stderr_logger();
 }    // namespace securefs

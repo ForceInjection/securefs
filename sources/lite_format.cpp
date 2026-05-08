@@ -1,5 +1,4 @@
 #include "lite_format.h"
-#include "apple_xattr_workaround.h"
 #include "crypto.h"
 #include "exceptions.h"
 #include "lite_long_name_lookup_table.h"
@@ -7,8 +6,10 @@
 #include "logger.h"
 #include "mystring.h"
 #include "myutils.h"
+#include "params.pb.h"
 #include "platform.h"
 #include "tags.h"
+#include "xattr_name.h"
 
 #include <absl/base/thread_annotations.h>
 #include <absl/container/inlined_vector.h>
@@ -21,11 +22,6 @@
 #include <cryptopp/blake2.h>
 #include <cryptopp/sha.h>
 #include <cstdio>
-#include <fruit/component.h>
-#include <fruit/fruit.h>
-#include <fruit/fruit_forward_decls.h>
-#include <fruit/macro.h>
-#include <functional>
 #include <uni_algo/case.h>
 #include <uni_algo/norm.h>
 
@@ -73,6 +69,10 @@ void StreamOpener::validate()
     if (max_padding_size_ > 0)
     {
         warn_if_key_not_random(padding_master_key_, __FILE__, __LINE__);
+        if (padding_master_key_ == decltype(padding_master_key_)())
+        {
+            throw_runtime_error("Padding key is empty");
+        }
     }
 }
 
@@ -167,7 +167,7 @@ namespace
     class LegacyNameTranslator : public AESSIVBasedNameTranslator
     {
     public:
-        INJECT(LegacyNameTranslator(ANNOTATED(tNameMasterKey, const key_type&) name_master_key))
+        LegacyNameTranslator(const key_type& name_master_key)
             : AESSIVBasedNameTranslator(name_master_key)
         {
         }
@@ -214,7 +214,7 @@ namespace
             {
                 return result;
             }
-            return InvalidNameTag();
+            return InvalidNameTag{};
         }
 
         std::string encrypt_path_for_symlink(std::string_view path) override
@@ -325,18 +325,26 @@ namespace
     class NewStyleNameTranslator : public AESSIVBasedNameTranslator
     {
     private:
+        std::string long_name_suffix_;
         unsigned threshold_;
 
     public:
         static constexpr size_t kHashSize = 32;
         static constexpr size_t kComponentSizeInSymlink = 60;
 
-        static constexpr std::string_view kLongNameSuffix = "...";
-
-        INJECT(NewStyleNameTranslator(ANNOTATED(tNameMasterKey, const key_type&) name_master_key,
-                                      ANNOTATED(tLongNameThreshold, unsigned) long_name_threshold))
-            : AESSIVBasedNameTranslator(name_master_key), threshold_(long_name_threshold)
+        static constexpr std::string_view kLegacyLongNameSuffix = "...";
+        // Default to "..." for backward compatibility if not specified.
+        NewStyleNameTranslator(const key_type& name_master_key,
+                               unsigned long_name_threshold,
+                               std::string long_name_suffix)
+            : AESSIVBasedNameTranslator(name_master_key)
+            , threshold_(long_name_threshold)
+            , long_name_suffix_(std::move(long_name_suffix))
         {
+            if (long_name_suffix_.empty())
+            {
+                long_name_suffix_ = kLegacyLongNameSuffix;
+            }
         }
 
         std::string encrypt_full_path(std::string_view path,
@@ -394,7 +402,7 @@ namespace
                                                  aes_buffer.data());
                     base32_encode(aes_buffer.data(), aes_buffer.size(), part);
                     result.append(part);
-                    result.append(kLongNameSuffix);
+                    result.append(long_name_suffix_);
                 }
             }
             if (out_encrypted_last_component != nullptr && !splits.empty()
@@ -416,7 +424,7 @@ namespace
         std::variant<InvalidNameTag, LongNameTag, std::string>
         decrypt_path_component(std::string_view path) override
         {
-            if (absl::EndsWith(path, kLongNameSuffix))
+            if (absl::EndsWith(path, long_name_suffix_))
             {
                 return LongNameTag{};
             }
@@ -511,7 +519,7 @@ namespace
     class NoOpNameTranslator : public NameTranslator
     {
     public:
-        INJECT(NoOpNameTranslator()) {}
+        NoOpNameTranslator() = default;
         bool is_no_op() const noexcept override { return true; }
         std::string encrypt_full_path(std::string_view path,
                                       std::string* out_encrypted_last_component) override
@@ -547,9 +555,9 @@ namespace
     class PathNormalizingNameTranslator : public NameTranslator
     {
     public:
-        (PathNormalizingNameTranslator(std::unique_ptr<NameTranslator> delegate,
-                                       bool case_fold,
-                                       bool nfc))
+        PathNormalizingNameTranslator(std::shared_ptr<NameTranslator> delegate,
+                                      bool case_fold,
+                                      bool nfc)
             : delegate_(std::move(delegate)), case_fold_(case_fold), nfc_(nfc)
         {
         }
@@ -601,7 +609,7 @@ namespace
         }
 
     private:
-        std::unique_ptr<NameTranslator> delegate_;
+        std::shared_ptr<NameTranslator> delegate_;
         bool case_fold_;
         bool nfc_;
     };
@@ -743,7 +751,7 @@ void FuseHighLevelOps::initialize(fuse_conn_info* info)
 {
     (void)info;
 #ifdef FSP_FUSE_CAP_READDIR_PLUS
-    if (opener_.can_compute_virtual_size() && (info->capable & FSP_FUSE_CAP_READDIR_PLUS))
+    if (opener_->can_compute_virtual_size() && (info->capable & FSP_FUSE_CAP_READDIR_PLUS))
     {
         info->want |= FSP_FUSE_CAP_READDIR_PLUS;
         read_dir_plus_ = true;
@@ -753,14 +761,14 @@ void FuseHighLevelOps::initialize(fuse_conn_info* info)
 
 int FuseHighLevelOps::vstatfs(const char* path, fuse_statvfs* buf, const fuse_context* ctx)
 {
-    root_.statfs(buf);
-    buf->f_namemax = name_trans_.max_virtual_path_component_size(buf->f_namemax);
+    root_->statfs(buf);
+    buf->f_namemax = name_trans_->max_virtual_path_component_size(buf->f_namemax);
     return 0;
 }
 int FuseHighLevelOps::vgetattr(const char* path, fuse_stat* buf, const fuse_context* ctx)
 {
-    auto enc_path = name_trans_.encrypt_full_path(path, nullptr);
-    if (!root_.stat(enc_path, buf))
+    auto enc_path = name_trans_->encrypt_full_path(path, nullptr);
+    if (!root_->stat(enc_path, buf))
         return -ENOENT;
     if (buf->st_size <= 0)
         return 0;
@@ -774,15 +782,15 @@ int FuseHighLevelOps::vgetattr(const char* path, fuse_stat* buf, const fuse_cont
         // 'buf->st_size' is the expected link size, but on NTFS volumes the link starts with
         // 'IntxLNK\1' followed by the UTF-16 encoded target.
         std::string buffer(buf->st_size, '\0');
-        ssize_t link_size = root_.readlink(enc_path, &buffer[0], buffer.size());
+        ssize_t link_size = root_->readlink(enc_path, &buffer[0], buffer.size());
         if (link_size != buf->st_size && link_size != (buf->st_size - 8) / 2)
             throwVFSException(EIO);
 
-        if (!name_trans_.is_no_op())
+        if (!name_trans_->is_no_op())
         {
             // Resize to actual size
             buffer.resize(static_cast<size_t>(link_size));
-            auto resolved = name_trans_.decrypt_path_from_symlink(buffer);
+            auto resolved = name_trans_->decrypt_path_from_symlink(buffer);
             buf->st_size = resolved.size();
         }
         else
@@ -796,15 +804,18 @@ int FuseHighLevelOps::vgetattr(const char* path, fuse_stat* buf, const fuse_cont
     case S_IFREG:
         if (buf->st_size > 0)
         {
-            if (opener_.can_compute_virtual_size())
+            if (opener_->can_compute_virtual_size())
             {
-                buf->st_size = opener_.compute_virtual_size(buf->st_size);
+                buf->st_size = opener_->compute_virtual_size(buf->st_size);
             }
             else
             {
                 try
                 {
-                    auto virtual_file = opener_.open(root_.open_file_stream(enc_path, O_RDONLY, 0));
+                    auto physical_file = root_->open_file_stream(enc_path, O_RDONLY, 0);
+                    physical_file->lock(true);
+                    DEFER(physical_file->unlock());
+                    auto virtual_file = opener_->open(physical_file);
                     buf->st_size = virtual_file->size();
                 }
                 catch (const std::exception& e)
@@ -813,6 +824,7 @@ int FuseHighLevelOps::vgetattr(const char* path, fuse_stat* buf, const fuse_cont
                               get_type_name(e).get(),
                               path,
                               e.what());
+                    throw;
                 }
             }
         }
@@ -835,9 +847,9 @@ int FuseHighLevelOps::vfgetattr(const char* path,
 int FuseHighLevelOps::vopendir(const char* path, fuse_file_info* info, const fuse_context* ctx)
 {
     auto dir = std::make_unique<DirectoryImpl>(
-        root_.norm_path_narrowed(name_trans_.encrypt_full_path(path, nullptr)),
-        name_trans_,
-        opener_,
+        root_->norm_path_narrowed(name_trans_->encrypt_full_path(path, nullptr)),
+        *name_trans_,
+        *opener_,
         read_dir_plus_);
     info->fh = reinterpret_cast<uintptr_t>(dir.release());
     return 0;
@@ -934,14 +946,14 @@ int FuseHighLevelOps::vunlink(const char* path, const fuse_context* ctx)
 {
     process_possible_long_name(path,
                                LongNameComponentAction::kDelete,
-                               [&](std::string&& enc_path) { root_.remove_file(enc_path); });
+                               [&](std::string&& enc_path) { root_->remove_file(enc_path); });
     return 0;
 };
 int FuseHighLevelOps::vmkdir(const char* path, fuse_mode_t mode, const fuse_context* ctx)
 {
     process_possible_long_name(path,
                                LongNameComponentAction::kCreate,
-                               [&](std::string&& enc_path) { root_.mkdir(enc_path, mode); });
+                               [&](std::string&& enc_path) { root_->mkdir(enc_path, mode); });
     return 0;
 }
 int FuseHighLevelOps::vrmdir(const char* path, const fuse_context* ctx)
@@ -950,15 +962,15 @@ int FuseHighLevelOps::vrmdir(const char* path, const fuse_context* ctx)
                                LongNameComponentAction::kDelete,
                                [&](std::string&& enc_path)
                                {
-                                   root_.remove_file_nothrow(
+                                   root_->remove_file_nothrow(
                                        absl::StrCat(enc_path, "/", kLongNameTableFileName));
-                                   root_.remove_directory(enc_path);
+                                   root_->remove_directory(enc_path);
                                });
     return 0;
 }
 int FuseHighLevelOps::vchmod(const char* path, fuse_mode_t mode, const fuse_context* ctx)
 {
-    root_.chmod(name_trans_.encrypt_full_path(path, nullptr), mode);
+    root_->chmod(name_trans_->encrypt_full_path(path, nullptr), mode);
     return 0;
 }
 int FuseHighLevelOps::vchown(const char* path,
@@ -966,7 +978,7 @@ int FuseHighLevelOps::vchown(const char* path,
                              fuse_gid_t gid,
                              const fuse_context* ctx)
 {
-    root_.chown(name_trans_.encrypt_full_path(path, nullptr), uid, gid);
+    root_->chown(name_trans_->encrypt_full_path(path, nullptr), uid, gid);
     return 0;
 }
 int FuseHighLevelOps::vsymlink(const char* to, const char* from, const fuse_context* ctx)
@@ -975,7 +987,7 @@ int FuseHighLevelOps::vsymlink(const char* to, const char* from, const fuse_cont
         from,
         LongNameComponentAction::kCreate,
         [&](std::string&& enc_path)
-        { root_.symlink(name_trans_.encrypt_path_for_symlink(to), enc_path); });
+        { root_->symlink(name_trans_->encrypt_path_for_symlink(to), enc_path); });
     return 0;
 }
 int FuseHighLevelOps::vlink(const char* src, const char* dest, const fuse_context* ctx)
@@ -984,7 +996,7 @@ int FuseHighLevelOps::vlink(const char* src, const char* dest, const fuse_contex
         dest,
         LongNameComponentAction::kCreate,
         [&](std::string&& enc_path)
-        { root_.link(name_trans_.encrypt_full_path(src, nullptr), enc_path); });
+        { root_->link(name_trans_->encrypt_full_path(src, nullptr), enc_path); });
     return 0;
 }
 int FuseHighLevelOps::vreadlink(const char* path, char* buf, size_t size, const fuse_context* ctx)
@@ -995,10 +1007,10 @@ int FuseHighLevelOps::vreadlink(const char* path, char* buf, size_t size, const 
         return 0;
     }
 
-    auto max_size = size / 5 * 8 + 32;
+    auto max_size = size * 2 + 127;
     std::vector<char> buffer(max_size);
-    root_.readlink(name_trans_.encrypt_full_path(path, nullptr), buffer.data(), max_size - 1);
-    std::string resolved = name_trans_.decrypt_path_from_symlink(std::string_view(buffer.data()));
+    root_->readlink(name_trans_->encrypt_full_path(path, nullptr), buffer.data(), max_size - 1);
+    std::string resolved = name_trans_->decrypt_path_from_symlink(std::string_view(buffer.data()));
     size_t copy_size = std::min(resolved.size(), size - 1);
     memcpy(buf, resolved.data(), copy_size);
     buf[copy_size] = '\0';
@@ -1007,13 +1019,13 @@ int FuseHighLevelOps::vreadlink(const char* path, char* buf, size_t size, const 
 int FuseHighLevelOps::vrename(const char* from, const char* to, const fuse_context* ctx)
 {
     std::string encrypted_last_component_from, encrypted_last_component_to;
-    auto enc_from = name_trans_.encrypt_full_path(from, &encrypted_last_component_from);
-    auto enc_to = name_trans_.encrypt_full_path(to, &encrypted_last_component_to);
+    auto enc_from = name_trans_->encrypt_full_path(from, &encrypted_last_component_from);
+    auto enc_to = name_trans_->encrypt_full_path(to, &encrypted_last_component_to);
 
     if (encrypted_last_component_from.empty() && encrypted_last_component_to.empty())
     {
         // Neither are long name, so fast path.
-        root_.rename(enc_from, enc_to);
+        root_->rename(enc_from, enc_to);
         return 0;
     }
 
@@ -1023,14 +1035,14 @@ int FuseHighLevelOps::vrename(const char* from, const char* to, const fuse_conte
 
     if (!encrypted_last_component_from.empty())
     {
-        table.remove_mapping_from_from_db(name_trans_.get_last_component(enc_from));
+        table.remove_mapping_from_from_db(name_trans_->get_last_component(enc_from));
     }
     if (!encrypted_last_component_to.empty())
     {
-        table.update_mapping_to_to_db(name_trans_.get_last_component(enc_to),
+        table.update_mapping_to_to_db(name_trans_->get_last_component(enc_to),
                                       encrypted_last_component_to);
     }
-    root_.rename(enc_from, enc_to);
+    root_->rename(enc_from, enc_to);
     return 0;
 }
 int FuseHighLevelOps::vfsync(const char* path,
@@ -1053,18 +1065,19 @@ int FuseHighLevelOps::vtruncate(const char* path, fuse_off_t len, const fuse_con
 }
 int FuseHighLevelOps::vutimens(const char* path, const fuse_timespec* ts, const fuse_context* ctx)
 {
-    root_.utimens(name_trans_.encrypt_full_path(path, nullptr), ts);
+    root_->utimens(name_trans_->encrypt_full_path(path, nullptr), ts);
     return 0;
 }
 int FuseHighLevelOps::vlistxattr(const char* path, char* list, size_t size, const fuse_context* ctx)
 {
-    int rc = root_.listxattr(name_trans_.encrypt_full_path(path, nullptr).c_str(), list, size);
-    if (rc < 0)
-    {
-        return rc;
-    }
-    transform_listxattr_result(list, size);
-    return rc;
+    auto encrypted_path = name_trans_->encrypt_full_path(path, nullptr);
+
+    return generic_xattr::wrapped_listxattr(
+        [&](char* buffer, size_t size)
+        { return root_->listxattr(encrypted_path.c_str(), buffer, size); },
+        xattr_name_cryptor_.get(),
+        list,
+        size);
 }
 int FuseHighLevelOps::vgetxattr(const char* path,
                                 const char* name,
@@ -1077,32 +1090,32 @@ int FuseHighLevelOps::vgetxattr(const char* path,
     {
         return -EINVAL;
     }
-    if (int rc = precheck_getxattr(&name); rc <= 0)
-    {
-        return rc;
-    }
+    std::string wrapped_name = generic_xattr::encrypt_xattr_name(xattr_name_cryptor_.get(), name);
+
     if (!value)
     {
-        ssize_t rc = root_.getxattr(
-            name_trans_.encrypt_full_path(path, nullptr).c_str(), name, nullptr, 0);
+        ssize_t rc = root_->getxattr(name_trans_->encrypt_full_path(path, nullptr).c_str(),
+                                     wrapped_name.c_str(),
+                                     nullptr,
+                                     0);
         if (rc < 0)
         {
             return rc;
         }
-        return static_cast<int>(xattr_.infer_decrypted_size(rc));
+        return static_cast<int>(xattr_->infer_decrypted_size(rc));
     }
-    std::vector<byte> underlying_data(xattr_.infer_encrypted_size(size));
-    auto rc = root_.getxattr(name_trans_.encrypt_full_path(path, nullptr).c_str(),
-                             name,
-                             underlying_data.data(),
-                             underlying_data.size());
+    std::vector<byte> underlying_data(xattr_->infer_encrypted_size(size));
+    auto rc = root_->getxattr(name_trans_->encrypt_full_path(path, nullptr).c_str(),
+                              wrapped_name.c_str(),
+                              underlying_data.data(),
+                              underlying_data.size());
     if (rc < 0)
     {
         return static_cast<int>(rc);
     }
-    xattr_.decrypt(
+    xattr_->decrypt(
         underlying_data.data(), underlying_data.size(), reinterpret_cast<byte*>(value), size);
-    return static_cast<int>(xattr_.infer_decrypted_size(rc));
+    return static_cast<int>(xattr_->infer_decrypted_size(rc));
 }
 int FuseHighLevelOps::vsetxattr(const char* path,
                                 const char* name,
@@ -1116,29 +1129,26 @@ int FuseHighLevelOps::vsetxattr(const char* path,
     {
         return -EINVAL;
     }
-    if (int rc = precheck_setxattr(&name, &flags); rc <= 0)
-    {
-        return rc;
-    }
     if (!value || size == 0)
     {
         return 0;
     }
-    auto data = xattr_.encrypt(value, size);
-    return root_.setxattr(name_trans_.encrypt_full_path(path, nullptr).c_str(),
-                          name,
-                          data.data(),
-                          data.size(),
-                          flags);
+
+    std::string wrapped_name = generic_xattr::encrypt_xattr_name(xattr_name_cryptor_.get(), name);
+
+    auto data = xattr_->encrypt(value, size);
+    return root_->setxattr(name_trans_->encrypt_full_path(path, nullptr).c_str(),
+                           wrapped_name.c_str(),
+                           data.data(),
+                           data.size(),
+                           flags);
 }
 int FuseHighLevelOps::vremovexattr(const char* path, const char* name, const fuse_context* ctx)
 {
-    int rc = precheck_removexattr(&name);
-    if (rc <= 0)
-    {
-        return rc;
-    }
-    return root_.removexattr(name_trans_.encrypt_full_path(path, nullptr).c_str(), name);
+    std::string wrapped_name = generic_xattr::encrypt_xattr_name(xattr_name_cryptor_.get(), name);
+
+    return root_->removexattr(name_trans_->encrypt_full_path(path, nullptr).c_str(),
+                              wrapped_name.c_str());
 }
 std::unique_ptr<File> FuseHighLevelOps::open(std::string_view path, int flags, unsigned mode)
 {
@@ -1165,7 +1175,7 @@ std::unique_ptr<File> FuseHighLevelOps::open(std::string_view path, int flags, u
         path,
         (flags & O_CREAT) ? LongNameComponentAction::kCreate : LongNameComponentAction::kIgnore,
         [&](std::string&& enc_path)
-        { fp = std::make_unique<File>(root_.open_file_stream(enc_path, flags, mode), opener_); });
+        { fp = std::make_unique<File>(root_->open_file_stream(enc_path, flags, mode), *opener_); });
 
     if (flags & O_TRUNC)
     {
@@ -1176,8 +1186,8 @@ std::unique_ptr<File> FuseHighLevelOps::open(std::string_view path, int flags, u
 }
 std::string FuseHighLevelOps::long_name_table_file_name(absl::string_view enc_path)
 {
-    return root_.norm_path_narrowed(
-        absl::StrCat(name_trans_.remove_last_component(enc_path), "/", kLongNameTableFileName));
+    return root_->norm_path_narrowed(
+        absl::StrCat(name_trans_->remove_last_component(enc_path), "/", kLongNameTableFileName));
 }
 void FuseHighLevelOps::process_possible_long_name(
     absl::string_view path,
@@ -1186,11 +1196,11 @@ void FuseHighLevelOps::process_possible_long_name(
 {
     if (action == LongNameComponentAction::kIgnore)
     {
-        callback(name_trans_.encrypt_full_path(path, nullptr));
+        callback(name_trans_->encrypt_full_path(path, nullptr));
         return;
     }
     std::string encrypted_last_component, enc_path;
-    enc_path = name_trans_.encrypt_full_path(path, &encrypted_last_component);
+    enc_path = name_trans_->encrypt_full_path(path, &encrypted_last_component);
 
     if (encrypted_last_component.empty())
     {
@@ -1203,84 +1213,41 @@ void FuseHighLevelOps::process_possible_long_name(
     switch (action)
     {
     case LongNameComponentAction::kCreate:
-        table.update_mapping(name_trans_.get_last_component(enc_path), encrypted_last_component);
+        table.update_mapping(name_trans_->get_last_component(enc_path), encrypted_last_component);
         break;
     case LongNameComponentAction::kDelete:
-        table.remove_mapping(name_trans_.get_last_component(enc_path));
+        table.remove_mapping(name_trans_->get_last_component(enc_path));
         break;
     default:
         throw_runtime_error("Unspecified action");
     }
     callback(std::move(enc_path));
 }
-fruit::Component<
-    fruit::Required<const NameNormalizationFlags, fruit::Annotated<tNameMasterKey, key_type>>,
-    NameTranslator>
-get_name_translator_component()
-{
-    return fruit::createComponent()
-        .registerProvider<fruit::Annotated<tLongNameThreshold, unsigned>(
-            const NameNormalizationFlags&)>([](const NameNormalizationFlags& flags)
-                                            { return flags.long_name_threshold; })
-        .registerProvider(
-            [](const NameNormalizationFlags& flags,
-               const std::function<std::unique_ptr<NoOpNameTranslator>()>& no_op_factory,
-               const std::function<std::unique_ptr<NewStyleNameTranslator>()>& new_style_factory,
-               const std::function<std::unique_ptr<LegacyNameTranslator>()>& legacy_factory)
-                -> NameTranslator*
-            {
-                if (flags.no_op)
-                {
-                    return no_op_factory().release();
-                }
-                std::unique_ptr<NameTranslator> inner;
-                if (flags.long_name_threshold > 0)
-                {
-                    inner = new_style_factory();
-                }
-                else
-                {
-                    inner = legacy_factory();
-                }
-                if (!flags.should_case_fold && !flags.should_normalize_nfc)
-                {
-                    return inner.release();
-                }
-                return new PathNormalizingNameTranslator(
-                    std::move(inner), flags.should_case_fold, flags.should_normalize_nfc);
-            });
-}
 
-fruit::Component<fruit::Required<fruit::Annotated<tNameMasterKey, key_type>>, NameTranslator>
-get_name_translator_component(const NameNormalizationFlags* flags)
+std::shared_ptr<NameTranslator>
+make_name_translator(const NameNormalizationFlags& flags,
+                     const StrongType<key_type, tNameMasterKey>& name_master_key)
 {
-    if (flags->no_op)
+    if (flags.no_op)
     {
-        return fruit::createComponent().bind<NameTranslator, NoOpNameTranslator>();
+        return std::make_shared<NoOpNameTranslator>();
     }
-    return fruit::createComponent()
-        .bindInstance(*flags)
-        .registerProvider<NameTranslator*(const NameNormalizationFlags&,
-                                          fruit::Annotated<tNameMasterKey, const key_type&>)>(
-            [](const NameNormalizationFlags& flags, const key_type& key) -> NameTranslator*
-            {
-                std::unique_ptr<NameTranslator> inner;
-                if (flags.long_name_threshold > 0)
-                {
-                    inner
-                        = std::make_unique<NewStyleNameTranslator>(key, flags.long_name_threshold);
-                }
-                else
-                {
-                    inner = std::make_unique<LegacyNameTranslator>(key);
-                }
-                if (!flags.should_case_fold && !flags.should_normalize_nfc)
-                {
-                    return inner.release();
-                }
-                return new PathNormalizingNameTranslator(
-                    std::move(inner), flags.should_case_fold, flags.should_normalize_nfc);
-            });
+    std::shared_ptr<NameTranslator> inner;
+    if (flags.long_name_threshold > 0)
+    {
+        inner = std::make_shared<NewStyleNameTranslator>(
+            name_master_key.get(), flags.long_name_threshold, flags.long_name_suffix);
+    }
+    else
+    {
+        inner = std::make_shared<LegacyNameTranslator>(name_master_key.get());
+    }
+    if (flags.should_case_fold || flags.should_normalize_nfc)
+    {
+        return std::make_shared<PathNormalizingNameTranslator>(
+            inner, flags.should_case_fold, flags.should_normalize_nfc);
+    }
+    return inner;
 }
 
 std::string_view NameTranslator::get_last_component(std::string_view path)
@@ -1291,5 +1258,61 @@ std::string_view NameTranslator::get_last_component(std::string_view path)
 std::string_view NameTranslator::remove_last_component(std::string_view path)
 {
     return path.substr(0, path.rfind('/') + 1);
+}
+
+void change_long_name_suffix(const std::string& data_dir,
+                             DecryptedSecurefsParams& mutable_params,
+                             const std::string& new_long_name_suffix)
+{
+    if (new_long_name_suffix.empty())
+    {
+        throwInvalidArgumentException("new_long_name_suffix cannot be empty");
+    }
+    std::string_view old_suffix = mutable_params.lite_format_params().long_name_suffix();
+    if (old_suffix.empty())
+    {
+        old_suffix = NewStyleNameTranslator::kLegacyLongNameSuffix;
+    }
+    if (old_suffix == new_long_name_suffix)
+    {
+        return;
+    }
+
+    OSService root(data_dir);
+    std::vector<std::string> dirs_with_long_name_table;
+    root.recursive_traverse(".",
+                            [&](const std::string& dir, const std::string& name, int)
+                            {
+                                if (name == kLongNameTableFileName)
+                                {
+                                    dirs_with_long_name_table.push_back(dir);
+                                }
+                            });
+
+    for (const auto& dir : dirs_with_long_name_table)
+    {
+        auto full_dir_name = root.norm_path_narrowed(dir);
+        auto full_table_file_name
+            = root.norm_path_narrowed(absl::StrCat(dir, "/", kLongNameTableFileName));
+
+        LongNameLookupTable table(full_table_file_name, false);
+        LockGuard<LongNameLookupTable> lg(table);
+        auto hashes = table.list_hashes();
+        for (const auto& hash : hashes)
+        {
+            if (!absl::EndsWith(hash, old_suffix))
+            {
+                continue;
+            }
+            auto new_hash = absl::StrCat(hash.substr(0, hash.size() - old_suffix.size()),
+                                         new_long_name_suffix);
+            auto old_value = table.lookup(hash);
+            table.update_mapping(new_hash, old_value);
+            table.remove_mapping(hash);
+            root.rename(absl::StrCat(dir, "/", hash), absl::StrCat(dir, "/", new_hash));
+        }
+    }
+
+    mutable_params.mutable_lite_format_params()->set_long_name_suffix(new_long_name_suffix);
 }
 }    // namespace securefs::lite_format

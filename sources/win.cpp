@@ -14,17 +14,40 @@
 #include <cerrno>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/utime.h>
 #include <time.h>
 #include <typeinfo>
+#include <vector>    // Added for std::vector
 
 #include <VersionHelpers.h>
 #include <Windows.h>
+#include <fcntl.h>
 #include <io.h>
 #include <sddl.h>
 #include <strsafe.h>
+
+static constexpr std::string_view kSecurefsSymlinkPrefix = R"(\??\UNC\securefs\P)";
+
+static std::string prepend_symlink_prefix(std::string_view path)
+{
+    std::string modified_path(path);
+    std::replace(modified_path.begin(), modified_path.end(), '/', '\\');
+    return absl::StrCat(kSecurefsSymlinkPrefix, modified_path);
+}
+
+static std::string remove_symlink_prefix(std::string_view path)
+{
+    if (absl::StartsWith(path, kSecurefsSymlinkPrefix))
+    {
+        std::string stripped_path(path.substr(kSecurefsSymlinkPrefix.size()));
+        std::replace(stripped_path.begin(), stripped_path.end(), '\\', '/');
+        return stripped_path;
+    }
+    return std::string(path);
+}
 
 static inline uint64_t convert_dword_pair(uint64_t low_part, uint64_t high_part)
 {
@@ -460,15 +483,48 @@ static void stat_file_handle(HANDLE hd, fuse_stat* st)
     st->st_nlink = static_cast<fuse_nlink_t>(info.nNumberOfLinks);
     st->st_uid = securefs::OSService::getuid();
     st->st_gid = securefs::OSService::getgid();
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-        st->st_mode = S_IFDIR | 0755;
-    else
-        st->st_mode = S_IFREG | 0755;
     st->st_dev = info.dwVolumeSerialNumber;
     st->st_ino = convert_dword_pair(info.nFileIndexLow, info.nFileIndexHigh);
     st->st_size = convert_dword_pair(info.nFileSizeLow, info.nFileSizeHigh);
     st->st_blksize = 4096;
     st->st_blocks = (st->st_size + 4095) / 4096 * (4096 / 512);
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+    {
+        st->st_mode = S_IFLNK | 0777;
+
+        std::vector<char> buffer(65535);
+        DWORD returned_length;
+        if (DeviceIoControl(hd,
+                            FSCTL_GET_REPARSE_POINT,
+                            nullptr,
+                            0,
+                            buffer.data(),
+                            static_cast<DWORD>(buffer.size()),
+                            &returned_length,
+                            nullptr))
+        {
+            auto reparse_data = reinterpret_cast<REPARSE_DATA_BUFFER*>(buffer.data());
+            if (reparse_data->ReparseTag != IO_REPARSE_TAG_SYMLINK)
+            {
+                THROW_WINDOWS_EXCEPTION(
+                    ERROR_INVALID_PARAMETER,
+                    L"DeviceIoControl(FSCTL_GET_REPARSE_POINT) returned invalid reparse tag");
+            }
+            std::wstring_view target(
+                reparse_data->SymbolicLinkReparseBuffer.PathBuffer
+                    + reparse_data->SymbolicLinkReparseBuffer.SubstituteNameOffset
+                        / sizeof(wchar_t),
+                reparse_data->SymbolicLinkReparseBuffer.SubstituteNameLength / sizeof(wchar_t));
+            size_t target_size = narrow_string(target).size();
+            st->st_size = target_size > kSecurefsSymlinkPrefix.size()
+                ? target_size - kSecurefsSymlinkPrefix.size()
+                : 0;
+        }
+    }
+    else if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        st->st_mode = S_IFDIR | 0755;
+    else
+        st->st_mode = S_IFREG | 0755;
 }
 
 class WindowsFileStream final : public FileStream
@@ -555,8 +611,7 @@ public:
             if (flags & O_EXCL)
                 create_flags = CREATE_NEW;
             else if (flags & O_TRUNC)
-                throwInvalidArgumentException(
-                    "On Windows, O_TRUNC cannot be specified together with O_CREAT");
+                create_flags = CREATE_ALWAYS;
             else
                 create_flags = OPEN_ALWAYS;
         }
@@ -951,11 +1006,66 @@ void OSService::chown(const std::string&, fuse_uid_t, fuse_gid_t) const { (void)
 
 ssize_t OSService::readlink(const std::string& path, char* output, size_t size) const
 {
-    throwVFSException(ENOSYS);
+    auto npath = norm_path(path);
+    HANDLE handle = CreateFileW(npath.c_str(),
+                                GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr,
+                                OPEN_EXISTING,
+                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                                nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+    {
+        THROW_WINDOWS_EXCEPTION_WITH_PATH(GetLastError(), L"CreateFileW", npath);
+    }
+    DEFER(CloseHandle(handle));
+
+    std::vector<char> buffer(65535);
+    DWORD returned_length;
+    if (!DeviceIoControl(handle,
+                         FSCTL_GET_REPARSE_POINT,
+                         nullptr,
+                         0,
+                         buffer.data(),
+                         static_cast<DWORD>(buffer.size()),
+                         &returned_length,
+                         nullptr))
+    {
+        THROW_WINDOWS_EXCEPTION_WITH_PATH(GetLastError(), L"DeviceIoControl", npath);
+    }
+
+    auto reparse_data = reinterpret_cast<REPARSE_DATA_BUFFER*>(buffer.data());
+    if (reparse_data->ReparseTag != IO_REPARSE_TAG_SYMLINK)
+    {
+        throwVFSException(EINVAL);
+    }
+
+    std::wstring_view target(
+        reparse_data->SymbolicLinkReparseBuffer.PathBuffer
+            + reparse_data->SymbolicLinkReparseBuffer.SubstituteNameOffset / sizeof(wchar_t),
+        reparse_data->SymbolicLinkReparseBuffer.SubstituteNameLength / sizeof(wchar_t));
+    std::string stripped = remove_symlink_prefix(narrow_string(target));
+    size_t copy_length = std::min(size, stripped.size());
+    if (output && size > 0)
+    {
+        memcpy(output, stripped.data(), copy_length);
+    }
+    return copy_length;
 }
-void OSService::symlink(const std::string& source, const std::string& dest) const
+
+void OSService::symlink(const std::string& to, const std::string& from) const
 {
-    throwVFSException(ENOSYS);
+    auto transformed_target = widen_string(prepend_symlink_prefix(to));
+    auto wide_source = norm_path(from);
+
+    if (!CreateSymbolicLinkW(wide_source.c_str(),
+                             transformed_target.c_str(),
+                             SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE))
+    {
+        DWORD err = GetLastError();
+        THROW_WINDOWS_EXCEPTION_WITH_TWO_PATHS(
+            err, L"CreateSymbolicLinkW", wide_source, transformed_target);
+    }
 }
 
 void OSService::rename(const std::string& a, const std::string& b) const
@@ -972,9 +1082,12 @@ int64_t OSService::raise_fd_limit() noexcept
     return std::numeric_limits<int32_t>::max();
 }
 
-void OSService::enter_background()
+void OSService::set_file_descriptor_in_binary_mode(int fd)
 {
-    WARN_LOG("Entering background mode is not allowed on Windows, because you can't unmount then");
+    if (_setmode(fd, _O_BINARY) == -1)
+    {
+        THROW_POSIX_EXCEPTION(errno, "Failed to set file descriptor to binary mode");
+    }
 }
 
 class WindowsDirectoryTraverser final : public DirectoryTraverser
@@ -1033,10 +1146,18 @@ public:
             *name = narrow_string(m_data.cFileName);
         if (st)
         {
-            if (m_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            if (m_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+            {
+                st->st_mode = 0777 | S_IFLNK;
+            }
+            else if (m_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            {
                 st->st_mode = 0755 | S_IFDIR;
+            }
             else
+            {
                 st->st_mode = 0755 | S_IFREG;
+            }
             st->st_size = convert_dword_pair(m_data.nFileSizeLow, m_data.nFileSizeHigh);
             filetime_to_unix_time(&m_data.ftCreationTime, &st->st_birthtim);
             filetime_to_unix_time(&m_data.ftLastAccessTime, &st->st_atim);
@@ -1208,6 +1329,290 @@ void windows_init(void)
               stderr);
         abort();
     }
+}
+
+bool OSService::is_process_running(pid_t pid)
+{
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (process != nullptr)
+    {
+        DEFER(CloseHandle(process));
+        return true;
+    }
+    DWORD error = GetLastError();
+    if (error == ERROR_INVALID_PARAMETER)
+    {
+        // The PID does not exist.
+        return false;
+    }
+    // If GetLastError is ERROR_ACCESS_DENIED, the process exists but
+    // we don't have permission to query it. For the purpose of
+    // "is it running", we should consider it running.
+    // Other errors might indicate temporary issues, but for simplicity,
+    // we'll assume if it's not ERROR_INVALID_PARAMETER, the PID likely exists.
+    return true;
+}
+pid_t OSService::get_current_process_id() { return GetCurrentProcessId(); }
+
+unsigned OSService::get_cmd_for_query_ioctl() noexcept
+{
+    return FSP_FUSE_IOCTL('s', 0, (unsigned)sizeof(unsigned));
+}
+unsigned OSService::get_cmd_for_trigger_unmount_ioctl() noexcept
+{
+    return FSP_FUSE_IOCTL('s', 0, 0);
+}
+bool OSService::query_if_mounted_by_ioctl() const
+{
+    unsigned magic = 0;
+    return DeviceIoControl(m_root_handle,
+                           FSP_FUSE_CTLCODE_FROM_IOCTL(get_cmd_for_query_ioctl()),
+                           nullptr,
+                           0,
+                           &magic,
+                           sizeof(magic),
+                           nullptr,
+                           nullptr)
+        && magic == get_magic_for_mounted_status();
+}
+void OSService::trigger_unmount_by_ioctl() const
+{
+    CHECK_CALL(DeviceIoControl(m_root_handle,
+                               FSP_FUSE_CTLCODE_FROM_IOCTL(get_cmd_for_trigger_unmount_ioctl()),
+                               nullptr,
+                               0,
+                               nullptr,
+                               0,
+                               nullptr,
+                               nullptr));
+}
+
+std::string OSService::win_quote_argv(std::string_view arg)
+{
+    // Rules based on CommandLineToArgvW parsing:
+    // 1. Arguments are separated by whitespace (space, tab).
+    // 2. Double quotes ("") delimit arguments with whitespace.
+    // 3. A double quote preceded by a backslash (\"") is a literal quote.
+    // 4. Backslashes are literal unless they precede a double quote.
+    // 5. 2N backslashes + "" -> N backslashes + delimiter quote.
+    // 6. 2N+1 backslashes + "" -> N backslashes + literal quote.
+
+    // Quoting is needed if the argument is empty, contains whitespace, or contains a double quote.
+    bool needs_quoting = arg.empty() || arg.find_first_of(" \t\"") != std::string_view::npos;
+
+    if (!needs_quoting)
+    {
+        return std::string(arg);
+    }
+
+    std::string quoted_arg;
+    quoted_arg.reserve(arg.size() + 2);    // Estimate minimum size
+    quoted_arg.push_back('"');
+
+    size_t i = 0;
+    while (i < arg.size())
+    {
+        if (arg[i] == '\\')
+        {
+            size_t backslash_count = 0;
+            while (i + backslash_count < arg.size() && arg[i + backslash_count] == '\\')
+            {
+                backslash_count++;
+            }
+            // Append the backslashes
+            for (size_t j = 0; j < backslash_count; ++j)
+            {
+                quoted_arg.push_back('\\');
+            }
+            // If the sequence is followed by a quote, double the backslashes again
+            if (i + backslash_count >= arg.size() || arg[i + backslash_count] == '"')
+            {
+                for (size_t j = 0; j < backslash_count; ++j)
+                {
+                    quoted_arg.push_back('\\');
+                }
+            }
+            i += backslash_count;
+        }
+        else if (arg[i] == '"')
+        {
+            // Escape the quote
+            quoted_arg.push_back('\\');
+            quoted_arg.push_back('"');
+            i++;
+        }
+        else
+        {
+            // Append other characters as is
+            quoted_arg.push_back(arg[i]);
+            i++;
+        }
+    }
+
+    quoted_arg.push_back('"');
+    return quoted_arg;
+}
+
+class WindowsChildProcess final : public OSService::ChildProcess
+{
+private:
+    HANDLE m_process_handle;
+
+public:
+    explicit WindowsChildProcess(HANDLE process_handle) : m_process_handle(process_handle)
+    {
+        if (m_process_handle == INVALID_HANDLE_VALUE || m_process_handle == nullptr)
+        {
+            throw WindowsException(ERROR_INVALID_HANDLE, L"WindowsChildProcess constructor");
+        }
+    }
+
+    ~WindowsChildProcess() override
+    {
+        if (m_process_handle != INVALID_HANDLE_VALUE && m_process_handle != nullptr)
+        {
+            CloseHandle(m_process_handle);
+        }
+    }
+
+    std::optional<int> exit_code() override;
+};
+
+std::optional<int> WindowsChildProcess::exit_code()
+{
+    DWORD current_exit_code;
+    if (!GetExitCodeProcess(m_process_handle, &current_exit_code))
+    {
+        THROW_WINDOWS_EXCEPTION(GetLastError(), L"GetExitCodeProcess");
+    }
+
+    if (current_exit_code == STILL_ACTIVE)
+    {
+        return {};
+    }
+    return static_cast<int>(current_exit_code);
+}
+
+std::unique_ptr<OSService::ChildProcess>
+OSService::execute_child_process_with_data(absl::Span<const std::string_view> args,
+                                           std::string_view stdin_data)
+{
+    if (args.empty())
+    {
+        throwInvalidArgumentException("Empty argument list");
+    }
+
+    std::string cmd_line_utf8;
+    for (size_t i = 0; i < args.size(); ++i)
+    {
+        cmd_line_utf8 += win_quote_argv(args[i]);
+        if (i < args.size() - 1)
+        {
+            cmd_line_utf8 += " ";
+        }
+    }
+    std::wstring cmd_line_utf16 = widen_string(cmd_line_utf8);
+    std::vector<wchar_t> mutable_cmd_line(cmd_line_utf16.begin(), cmd_line_utf16.end());
+    mutable_cmd_line.push_back(L'\0');
+
+    HANDLE hStdInRead = INVALID_HANDLE_VALUE;
+    HANDLE hStdInWrite = INVALID_HANDLE_VALUE;
+    PROCESS_INFORMATION pi{};
+    pi.hProcess = INVALID_HANDLE_VALUE;
+    pi.hThread = INVALID_HANDLE_VALUE;
+
+    DEFER({
+        CloseHandle(hStdInRead);
+        CloseHandle(hStdInWrite);
+        CloseHandle(pi.hThread);
+        // Process ID is managed by the destructor of `WindowsChildProcess`.
+    });
+
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+    sa.bInheritHandle = TRUE;
+    sa.lpSecurityDescriptor = nullptr;
+
+    if (!CreatePipe(&hStdInRead, &hStdInWrite, &sa, 0))
+    {
+        THROW_WINDOWS_EXCEPTION(GetLastError(), L"CreatePipe for stdin");
+    }
+
+    if (!SetHandleInformation(hStdInWrite, HANDLE_FLAG_INHERIT, 0))
+    {
+        THROW_WINDOWS_EXCEPTION(GetLastError(), L"SetHandleInformation for hStdInWrite");
+    }
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdInput = hStdInRead;
+    si.dwFlags |= STARTF_USESTDHANDLES;
+    si.dwFlags |= STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+
+    if (!CreateProcessW(nullptr,
+                        mutable_cmd_line.data(),
+                        nullptr,
+                        nullptr,
+                        TRUE,
+                        CREATE_NO_WINDOW,
+                        nullptr,
+                        nullptr,
+                        &si,
+                        &pi))
+    {
+        THROW_WINDOWS_EXCEPTION_WITH_PATH(GetLastError(), L"CreateProcessW", cmd_line_utf16);
+    }
+    auto result = std::make_unique<WindowsChildProcess>(pi.hProcess);
+
+    // Close the read end of the pipe in the parent process.
+    CloseHandle(hStdInRead);
+    hStdInRead = INVALID_HANDLE_VALUE;
+
+    try
+    {
+        if (!stdin_data.empty())
+        {
+            const char* pCurrentData = stdin_data.data();
+            SIZE_T remainingDataSize = stdin_data.size();
+
+            while (remainingDataSize > 0)
+            {
+                DWORD bytesToWriteThisCall = (remainingDataSize > MAX_SINGLE_BLOCK)
+                    ? MAX_SINGLE_BLOCK
+                    : static_cast<DWORD>(remainingDataSize);
+                DWORD bytesActuallyWritten = 0;
+                if (!WriteFile(hStdInWrite,
+                               pCurrentData,
+                               bytesToWriteThisCall,
+                               &bytesActuallyWritten,
+                               nullptr))
+                {
+                    THROW_WINDOWS_EXCEPTION(GetLastError(), L"WriteFile to child stdin");
+                }
+                if (bytesActuallyWritten == 0 && bytesToWriteThisCall > 0)
+                {
+                    throw WindowsException(ERROR_WRITE_FAULT,
+                                           L"WriteFile to child stdin wrote 0 bytes unexpectedly");
+                }
+                pCurrentData += bytesActuallyWritten;
+                remainingDataSize -= bytesActuallyWritten;
+            }
+        }
+    }
+    catch (...)
+    {
+        TerminateProcess(pi.hProcess, 1);
+        throw;
+    }
+
+    CloseHandle(hStdInWrite);
+    hStdInWrite = INVALID_HANDLE_VALUE;
+
+    return result;
 }
 }    // namespace securefs
 

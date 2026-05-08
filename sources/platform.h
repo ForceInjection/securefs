@@ -7,12 +7,16 @@
 #include <absl/base/thread_annotations.h>
 #include <absl/functional/function_ref.h>
 #include <absl/synchronization/mutex.h>
+#include <absl/types/span.h>
 #include <cerrno>
+
 #include <uni_algo/conv.h>
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stddef.h>
 #include <stdint.h>
 #include <string>
@@ -133,6 +137,7 @@ public:
 
 #ifdef _WIN32
 using native_string_type = std::wstring;
+using pid_t = DWORD;
 #else
 using native_string_type = std::string;
 #endif
@@ -214,7 +219,14 @@ public:
 
     std::unique_ptr<DirectoryTraverser> create_traverser(const std::string& dir) const;
 
-#ifdef __APPLE__
+    // The following functions are for a hacky way to query mount status and trigger unmount.
+    static unsigned get_cmd_for_query_ioctl() noexcept;
+    static unsigned get_cmd_for_trigger_unmount_ioctl() noexcept;
+    static unsigned get_magic_for_mounted_status() noexcept { return 0xA0FF933; }
+    bool query_if_mounted_by_ioctl() const;
+    void trigger_unmount_by_ioctl() const;
+
+#ifndef _WIN32
     // These APIs, unlike all others, report errors through negative error numbers as defined in
     // <errno.h>
     ssize_t listxattr(const char* path, char* buf, size_t size) const noexcept;
@@ -239,6 +251,7 @@ public:
     static uint32_t getuid() noexcept;
     static uint32_t getgid() noexcept;
     static int64_t raise_fd_limit() noexcept;
+    static void set_file_descriptor_in_binary_mode(int fd);
 
     static std::string temp_name(std::string_view prefix, std::string_view suffix);
     static const OSService& get_default();
@@ -250,7 +263,20 @@ public:
     static void read_password_with_confirmation(const char* prompt,
                                                 CryptoPP::AlignedSecByteBlock* output);
     static std::string stringify_system_error(int errcode);
-    static void enter_background();
+    static bool is_process_running(pid_t pid);
+    static pid_t get_current_process_id();
+#ifdef _WIN32
+    static std::string win_quote_argv(std::string_view arg);
+#endif
+
+    struct ChildProcess : public Object
+    {
+        // Returns `nullopt` if not exited yet.
+        virtual std::optional<int> exit_code() = 0;
+    };
+    static std::unique_ptr<ChildProcess>
+    execute_child_process_with_data(absl::Span<const std::string_view> args,
+                                    std::string_view stdin_data);
 };
 
 struct Colour

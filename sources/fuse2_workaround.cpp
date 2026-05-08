@@ -1,6 +1,10 @@
 #include "fuse2_workaround.h"
+#include "is_fuse_t.h"
 
+#include <chrono>
 #include <fuse.h>
+
+#include <csignal>
 
 #ifndef _WIN32
 #include <fuse_lowlevel.h>
@@ -9,67 +13,43 @@
 #include "logger.h"
 #include "myutils.h"
 
-#include <cerrno>
-#include <csignal>
-#include <pthread.h>
-#include <semaphore.h>
-
 #include <atomic>
 #include <thread>
 #include <vector>
+
+#include <cerrno>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <unistd.h>
+
+#else
+#include <fuse/winfsp_fuse.h>
 #endif
 
 namespace securefs
 {
 
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32)
+void clean_exit_fuse() { fsp_fuse_signal_handler(SIGINT); }
 #else
 namespace
 {
-    // Wrapper around POSIX semaphore. Needed because it is an async signal safe communication
-    // mechanism.
-    class Semaphore
+    int signal_pipefd[2]
+        = {-1, -1};    // signal_pipefd[0] is read end, signal_pipefd[1] is write end
+
+    void self_pipe_signal_handler(int sig) noexcept
     {
-    public:
-        Semaphore()
-        {
-            if (sem_init(&s_, 0, 0) < 0)
-                THROW_POSIX_EXCEPTION(errno, "Failed to initialize semaphore");
-        }
-        ~Semaphore() { sem_destroy(&s_); }
-        DISABLE_COPY_MOVE(Semaphore);
-
-        void wait()
-        {
-            while (true)
-            {
-                int rc = sem_wait(&s_);
-                if (rc < 0 && errno == EINTR)
-                {
-                    continue;
-                }
-                if (rc < 0)
-                {
-                    THROW_POSIX_EXCEPTION(errno, "sem_wait fails");
-                }
-                return;
-            }
-        }
-        void post()
-        {
-            if (sem_post(&s_) < 0)
-            {
-                THROW_POSIX_EXCEPTION(errno, "sem_post fails");
-            }
-        }
-
-    private:
-        sem_t s_;
-    };
-
-    Semaphore global_semaphore;
-
-    void signal_handler(int) { global_semaphore.post(); }
+        // Save and restore errno around the write call, as write can change errno
+        int saved_errno = errno;
+        char byte = (char)sig;
+        (void)write(signal_pipefd[1], &byte, 1);
+        errno = saved_errno;    // Restore errno
+    }
 
     void block_some_signals()
     {
@@ -87,7 +67,7 @@ namespace
         block_some_signals();
         std::vector<char> buffer(fuse_chan_bufsize(channel));
 
-        DEFER(global_semaphore.post());
+        DEFER(self_pipe_signal_handler(SIGINT));
 
         while (!fuse_session_exited(session))
         {
@@ -121,7 +101,7 @@ namespace
     {
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = &signal_handler;
+        sa.sa_handler = &self_pipe_signal_handler;
         sigemptyset(&sa.sa_mask);
         if (sigaction(sig, &sa, nullptr))
         {
@@ -129,15 +109,44 @@ namespace
         }
     }
 }    // namespace
+void clean_exit_fuse()
+{
+    if (is_fuse_t())
+    {
+        std::thread t(
+            []()
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                kill(getpid(), SIGINT);
+            });
+        t.detach();
+    }
+    else
+    {
+        self_pipe_signal_handler(SIGINT);
+    }
+}
 #endif
 
 int my_fuse_main(int argc, char** argv, fuse_operations* op, void* user_data)
 {
-#if defined(_WIN32) || defined(__APPLE__)
+#ifdef _WIN32
     return fuse_main(argc, argv, op, user_data);
 #else
+    if (is_fuse_t())
+    {
+        return fuse_main(argc, argv, op, user_data);
+    }
     char* mountpoint;
     int multithreaded;
+    if (pipe(signal_pipefd) < 0)
+    {
+        THROW_POSIX_EXCEPTION(errno, "pipe");
+    }
+    if (fcntl(signal_pipefd[1], F_SETFL, O_NONBLOCK) < 0)
+    {
+        THROW_POSIX_EXCEPTION(errno, "fcntl");
+    }
 
     auto fuse = fuse_setup(argc, argv, op, sizeof(*op), &mountpoint, &multithreaded, user_data);
     if (fuse == nullptr)
@@ -157,7 +166,7 @@ int my_fuse_main(int argc, char** argv, fuse_operations* op, void* user_data)
         return 3;
     }
 
-    std::atomic<int> error_code;
+    std::atomic<int> error_code{};
     std::vector<std::thread> workers(multithreaded ? std::thread::hardware_concurrency() : 1);
     for (auto&& w : workers)
     {
@@ -171,8 +180,21 @@ int my_fuse_main(int argc, char** argv, fuse_operations* op, void* user_data)
     std::thread waiter(
         [&]()
         {
-            block_some_signals();
-            global_semaphore.wait();
+            while (true)
+            {
+                char b;
+                if (read(signal_pipefd[0], &b, 1) > 0)
+                {
+                    break;
+                }
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                WARN_LOG("Failed to read from self pipe: %s",
+                         OSService::stringify_system_error((errno)));
+                continue;
+            }
             fuse_session_exit(session);
 
             for (auto&& w : workers)

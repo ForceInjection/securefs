@@ -1,5 +1,4 @@
 #include "full_format.h"
-#include "apple_xattr_workaround.h"
 #include "exceptions.h"
 #include "files.h"
 #include "logger.h"
@@ -8,12 +7,17 @@
 
 #include <absl/container/inlined_vector.h>
 #include <absl/strings/numbers.h>
+#include <absl/strings/str_cat.h>
 #include <absl/strings/str_split.h>
 
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+
+#if __has_include(<sys/xattr.h>)
+#include <sys/xattr.h>
+#endif
 
 namespace securefs::full_format
 {
@@ -32,7 +36,7 @@ void FuseHighLevelOps::initialize(struct fuse_conn_info* conn)
 }
 int FuseHighLevelOps::vstatfs(const char* path, fuse_statvfs* buf, const fuse_context* ctx)
 {
-    root_.statfs(buf);
+    root_->statfs(buf);
     return 0;
 };
 int FuseHighLevelOps::vgetattr(const char* path, fuse_stat* st, const fuse_context* ctx)
@@ -60,7 +64,7 @@ int FuseHighLevelOps::vfgetattr(const char* path,
 };
 int FuseHighLevelOps::vopendir(const char* path, fuse_file_info* info, const fuse_context* ctx)
 {
-    auto opened = open_all(path);
+    auto opened = open_all(path, true);
     if (!opened)
     {
         return -ENOENT;
@@ -79,7 +83,7 @@ int FuseHighLevelOps::vreleasedir(const char* path, fuse_file_info* info, const 
     {
         return -ENOTDIR;
     }
-    FilePtrHolder holder(fp, FileTableCloser(&ft_));
+    FilePtrHolder holder(fp, FileTableCloser(ft_.get()));
     // Let destructor does its job.
     return 0;
 };
@@ -102,7 +106,7 @@ int FuseHighLevelOps::vreaddir(const char* path,
     st.st_mode = S_IFDIR;
     filler(buf, ".", &st, 0);
 
-    st.st_ino = fp->get_parent_ino();
+    st.st_ino = to_inode_number(fp->get_parent_id());
     filler(buf, "..", &st, 0);
 
     fp->cast_as<Directory>()->iterate_over_entries(
@@ -131,7 +135,7 @@ int FuseHighLevelOps::vcreate(const char* path,
 };
 int FuseHighLevelOps::vopen(const char* path, fuse_file_info* info, const fuse_context* ctx)
 {
-    auto opened = open_all(path);
+    auto opened = open_all(path, true);
     if (!opened)
     {
         return -ENOENT;
@@ -151,7 +155,7 @@ int FuseHighLevelOps::vrelease(const char* path, fuse_file_info* info, const fus
     {
         return -EINVAL;
     }
-    FilePtrHolder holder(fp, FileTableCloser(&ft_));
+    FilePtrHolder holder(fp, FileTableCloser(ft_.get()));
     // Let destructor does its job.
     return 0;
 };
@@ -209,7 +213,7 @@ int FuseHighLevelOps::vunlink(const char* path, const fuse_context* ctx)
         }
     }
 
-    auto fp = ft_.open_as(id, type);
+    auto fp = ft_->open_as(id, type);
     FileLockGuard lg(*fp);
     fp->unlink();
     return 0;
@@ -233,7 +237,7 @@ int FuseHighLevelOps::vrmdir(const char* path, const fuse_context* ctx)
         }
     }
 
-    auto fp = ft_.open_as(id, type);
+    auto fp = ft_->open_as(id, type);
     FileLockGuard lg(*fp);
     fp->cast_as<Directory>()->iterate_over_entries(
         [](const std::string& name, const id_type& id, int type) -> bool
@@ -271,6 +275,11 @@ int FuseHighLevelOps::vchown(const char* path,
 };
 int FuseHighLevelOps::vsymlink(const char* to, const char* from, const fuse_context* ctx)
 {
+    if (is_windows() && to && to[0] == '/')
+    {
+        ERROR_LOG("Symlink target %s is absolute and therefore not supported", to);
+        return -EINVAL;
+    }
     auto holder = create(from, 0644, Symlink::class_type(), ctx->uid, ctx->gid);
     FileLockGuard fg(*holder);
     holder->cast_as<Symlink>()->set(to);
@@ -278,7 +287,7 @@ int FuseHighLevelOps::vsymlink(const char* to, const char* from, const fuse_cont
 };
 int FuseHighLevelOps::vlink(const char* src, const char* dest, const fuse_context* ctx)
 {
-    auto opened = open_all(src);
+    auto opened = open_all(src, true);
     if (!opened)
     {
         return -ENOENT;
@@ -298,6 +307,10 @@ int FuseHighLevelOps::vreadlink(const char* path, char* buf, size_t size, const 
     if (!size)
     {
         return -EFAULT;
+    }
+    if (path && strcmp(path, "/") == 0)
+    {
+        return -EISDIR;
     }
     auto opened = open_all(path);
     if (!opened)
@@ -338,7 +351,7 @@ int FuseHighLevelOps::vrename(const char* from, const char* to, const fuse_conte
     }
     if (has_to_item)
     {
-        auto holder = ft_.open_as(to_id, to_type);
+        auto holder = ft_->open_as(to_id, to_type);
         FileLockGuard lg(*holder);
         holder->unlink();
     }
@@ -356,7 +369,7 @@ int FuseHighLevelOps::vfsync(const char* path,
 };
 int FuseHighLevelOps::vtruncate(const char* path, fuse_off_t len, const fuse_context* ctx)
 {
-    auto opened = open_all(path);
+    auto opened = open_all(path, true);
     if (!opened)
     {
         return -ENOENT;
@@ -388,7 +401,6 @@ int FuseHighLevelOps::vlistxattr(const char* path, char* list, size_t size, cons
         FileLockGuard fg(**opened);
         rc = (**opened).listxattr(list, size);
     }
-    transform_listxattr_result(list, size);
     return rc;
 };
 int FuseHighLevelOps::vgetxattr(const char* path,
@@ -400,8 +412,6 @@ int FuseHighLevelOps::vgetxattr(const char* path,
 {
     if (position != 0)
         return -EINVAL;
-    if (int rc = precheck_getxattr(&name); rc <= 0)
-        return rc;
     auto opened = open_all(path);
     if (!opened)
     {
@@ -420,10 +430,11 @@ int FuseHighLevelOps::vsetxattr(const char* path,
 {
     if (position != 0)
         return -EINVAL;
-    if (int rc = precheck_setxattr(&name, &flags); rc <= 0)
-        return rc;
 
+#if __has_include(<sys/xattr.h>)
     flags &= XATTR_CREATE | XATTR_REPLACE;
+#endif
+
     auto opened = open_all(path);
     if (!opened)
     {
@@ -435,10 +446,6 @@ int FuseHighLevelOps::vsetxattr(const char* path,
 };
 int FuseHighLevelOps::vremovexattr(const char* path, const char* name, const fuse_context* ctx)
 {
-    if (int rc = precheck_removexattr(&name); rc <= 0)
-    {
-        return rc;
-    }
     auto opened = open_all(path);
     if (!opened)
     {
@@ -469,8 +476,8 @@ int FuseHighLevelOps::vgetpath(
         return copy_and_return(path);
     }
     absl::InlinedVector<std::string_view, 7> splits = absl::StrSplit(path, '/', absl::SkipEmpty());
-    uint64_t parent_ino = to_inode_number(kRootId);
-    FilePtrHolder holder = ft_.open_as(kRootId, Directory::class_type());
+    auto parent_id = kRootId;
+    FilePtrHolder holder = ft_->open_as(kRootId, Directory::class_type());
     for (auto& split : splits)
     {
         id_type id;
@@ -485,9 +492,9 @@ int FuseHighLevelOps::vgetpath(
             }
             normed_name = *get_result;
         }
-        holder = ft_.open_as(id, type);
-        holder->set_parent_ino(parent_ino);
-        parent_ino = holder->get_parent_ino();
+        holder = ft_->open_as(id, type);
+        holder->set_parent_id(parent_id);
+        parent_id = holder->get_id();
         split = normed_name;
     }
     std::string result;
@@ -500,33 +507,88 @@ int FuseHighLevelOps::vgetpath(
     return copy_and_return(result);
 };
 
-FuseHighLevelOps::OpenBaseResult FuseHighLevelOps::open_base(absl::string_view path)
+std::optional<FilePtrHolder>
+FuseHighLevelOps::generic_open(id_type parent_id,
+                               FilePtrHolder parent,
+                               absl::Span<const std::string_view> splits,
+                               int recursion_depth)
 {
-    absl::InlinedVector<std::string_view, 7> splits = absl::StrSplit(path, '/', absl::SkipEmpty());
-    uint64_t parent_ino = to_inode_number(kRootId);
-    FilePtrHolder holder = ft_.open_as(kRootId, Directory::class_type());
-    for (size_t i = 0; i + 1 < splits.size(); ++i)
+    if (recursion_depth >= 16)
     {
+        throwVFSException(ELOOP);
+    }
+    for (size_t i = 0; i < splits.size(); ++i)
+    {
+        if (splits[i] == ".")
+        {
+            continue;
+        }
+        if (splits[i] == "..")
+        {
+            parent_id = parent->get_parent_id();
+            parent = ft_->open_as(parent_id, Directory::class_type());
+            continue;
+        }
         id_type id;
         int type;
         {
-            FileLockGuard lg(*holder);
-            if (!holder->cast_as<Directory>()->get_entry(splits[i], id, type))
+            FileLockGuard lg(*parent);
+            if (!parent->cast_as<Directory>()->get_entry(splits[i], id, type))
             {
-                throwVFSException(ENOENT);
+                return {};
             }
         }
-        holder = ft_.open_as(id, type);
-        holder->set_parent_ino(parent_ino);
-        parent_ino = holder->get_parent_ino();
+        auto child = ft_->open_as(id, type);
+        child->set_parent_id(parent_id);
+
+        if (type == Symlink::class_type())
+        {
+            std::string target;
+            {
+                FileLockGuard lg(*child);
+                target = child->cast_as<Symlink>()->get();
+            }
+            absl::InlinedVector<std::string_view, 7> new_splits
+                = absl::StrSplit(target, '/', absl::SkipEmpty());
+            auto resolved
+                = generic_open(parent_id, std::move(parent), new_splits, recursion_depth + 1);
+            if (!resolved)
+            {
+                return {};
+            }
+            child = std::move(*resolved);
+        }
+        parent_id = child->get_id();
+        parent = std::move(child);
     }
-    return {std::move(holder), splits.empty() ? std::string_view() : splits.back()};
+    return parent;
+}
+
+FuseHighLevelOps::OpenBaseResult FuseHighLevelOps::open_base(absl::string_view path)
+{
+    absl::InlinedVector<std::string_view, 7> splits = absl::StrSplit(path, '/', absl::SkipEmpty());
+    auto root = ft_->open_as(kRootId, Directory::class_type());
+    if (splits.empty())
+    {
+        return {std::move(root), std::string_view()};
+    }
+    if (splits.size() == 1)
+    {
+        return {std::move(root), splits[0]};
+    }
+    auto generic_open_result = generic_open(
+        kRootId, std::move(root), absl::MakeConstSpan(splits.data(), splits.size() - 1));
+    if (!generic_open_result)
+    {
+        throwVFSException(ENOENT);
+    }
+    return {std::move(*generic_open_result), splits.back()};
 }
 FilePtrHolder
 FuseHighLevelOps::create(absl::string_view path, unsigned mode, int type, int uid, int gid)
 {
     auto [base_dir, last_component] = open_base(path);
-    auto holder = ft_.create_as(type);
+    auto holder = ft_->create_as(type);
     {
         FileLockGuard lg(*holder);
         holder->initialize_empty((mode & 0777) | FileBase::mode_for_type(type), uid, gid);
@@ -542,14 +604,15 @@ FuseHighLevelOps::create(absl::string_view path, unsigned mode, int type, int ui
         holder->unlink();
         throwVFSException(EEXIST);
     }
-    holder->set_parent_ino(to_inode_number(base_dir->get_id()));
+    holder->set_parent_id(base_dir->get_id());
     return holder;
 }
-std::optional<FilePtrHolder> FuseHighLevelOps::open_all(absl::string_view path)
+std::optional<FilePtrHolder> FuseHighLevelOps::open_all(absl::string_view path,
+                                                        bool resolve_last_symlink)
 {
     if (path.empty() || path == "/")
     {
-        return ft_.open_as(kRootId, Directory::class_type());
+        return ft_->open_as(kRootId, Directory::class_type());
     }
     auto [base_dir, last_component] = open_base(path);
     bool success = false;
@@ -564,8 +627,26 @@ std::optional<FilePtrHolder> FuseHighLevelOps::open_all(absl::string_view path)
     {
         return {};
     }
-    auto holder = ft_.open_as(id, type);
-    holder->set_parent_ino(to_inode_number(base_dir->get_id()));
+    auto holder = ft_->open_as(id, type);
+    holder->set_parent_id(base_dir->get_id());
+    if (resolve_last_symlink && holder->type() == Symlink::class_type())
+    {
+        std::string target;
+        {
+            FileLockGuard lock_guard(*holder);
+            target = holder->cast_as<Symlink>()->get();
+        }
+        absl::InlinedVector<std::string_view, 7> new_splits
+            = absl::StrSplit(target, '/', absl::SkipEmpty());
+        auto current_parent_id = base_dir->get_id();    // Evaluate get_id() first and store the ID
+        auto resolved = generic_open(
+            current_parent_id, std::move(base_dir), new_splits);    // Now the move is safe
+        if (!resolved)
+        {
+            return {};
+        }
+        holder = std::move(*resolved);
+    }
     return holder;
 }
 
@@ -578,6 +659,47 @@ void FuseHighLevelOps::postprocess_stat(fuse_stat* st)
     if (owner_override_.gid_override.has_value())
     {
         st->st_gid = *owner_override_.gid_override;
+    }
+}
+
+void RepoLocker::check_lock_file()
+{
+    lock_stream_ = open_lock_stream_checked();
+    auto pid = absl::StrCat(OSService::get_current_process_id());
+    lock_stream_->resize(0);
+    lock_stream_->write(pid.data(), 0, pid.size());
+}
+
+std::shared_ptr<FileStream> RepoLocker::open_lock_stream_checked()
+{
+    try
+    {
+        return root_->open_file_stream(kLockFileName, O_RDWR | O_CREAT | O_EXCL, 0644);
+    }
+    catch (const ExceptionBase& e)
+    {
+        if (e.error_number() != EEXIST)
+        {
+            throw;
+        }
+
+        auto result = root_->open_file_stream(kLockFileName, O_RDWR, 0644);
+        pid_t pid{};
+        if (absl::SimpleAtoi(result->as_string(), &pid) && OSService::is_process_running(pid))
+        {
+            ERROR_LOG("Failed to acquire lock file %s. Process %d is holding "
+                      "the lock.",
+                      root_->norm_path_narrowed(kLockFileName),
+                      pid);
+            throw;
+        }
+        else
+        {
+            WARN_LOG("Lock file %s exists but the process holding it has exited. The previous "
+                     "securefs probably exited abnormally.",
+                     root_->norm_path_narrowed(kLockFileName));
+            return result;
+        }
     }
 }
 

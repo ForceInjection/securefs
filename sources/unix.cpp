@@ -1,3 +1,6 @@
+#include "myutils.h"
+#include <cerrno>
+#include <fuse.h>
 #ifndef _WIN32
 #define _DARWIN_BETTER_REALPATH 1
 #include "exceptions.h"
@@ -11,25 +14,33 @@
 
 #include <cxxabi.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <typeinfo>
 #include <unistd.h>
 
-#ifdef __APPLE__
+#if __has_include(<sys/xattr.h>)
 #include <sys/xattr.h>
 #endif
+
+#include <signal.h>
+
+extern char** environ;
 
 namespace securefs
 {
@@ -182,6 +193,38 @@ public:
         if (rc < 0)
             THROW_POSIX_EXCEPTION(errno, "fsetxattr");
     }
+#elif __has_include(<sys/xattr.h>)
+
+    void removexattr(const char* name) override
+    {
+        auto rc = ::fremovexattr(m_fd, name);
+        if (rc < 0)
+            THROW_POSIX_EXCEPTION(errno, "fremovexattr");
+    }
+
+    ssize_t getxattr(const char* name, void* value, size_t size) override
+    {
+        ssize_t rc = ::fgetxattr(m_fd, name, value, size);
+        if (rc < 0)
+            THROW_POSIX_EXCEPTION(errno, "fgetxattr");
+        return rc;
+    }
+
+    ssize_t listxattr(char* buffer, size_t size) override
+    {
+        auto rc = ::flistxattr(m_fd, buffer, size);
+        if (rc < 0)
+            THROW_POSIX_EXCEPTION(errno, "flistxattr");
+        return rc;
+    }
+
+    void setxattr(const char* name, void* value, size_t size, int flags) override
+    {
+        auto rc = ::fsetxattr(m_fd, name, value, size, flags);
+        if (rc < 0)
+            THROW_POSIX_EXCEPTION(errno, "fsetxattr");
+    }
+
 #endif
 };
 
@@ -461,6 +504,33 @@ void OSService::get_current_time(fuse_timespec& current_time)
     clock_gettime(CLOCK_REALTIME, &current_time);
 }
 
+bool OSService::is_process_running(pid_t pid)
+{
+    // POSIX implementation (Linux, macOS, FreeBSD)
+
+    // kill(pid, 0) sends no signal but checks for existence and permissions.
+    // Returns 0 on success (process exists and visible).
+    // Returns -1 on error.
+    // If returns -1 and errno is ESRCH, the process does not exist.
+    // If returns -1 and errno is EPERM, the process exists but we don't have permission
+    // to signal it. For the purpose of "is it running", we consider it running.
+
+    if (pid <= 0)
+    {    // PIDs are positive; 0 means current process group, -1 means all processes
+        if (pid == 0)
+            return true;    // PID 0 typically means current process group
+        return false;       // Invalid PID
+    }
+
+    int result = kill(pid, 0);
+    if (result == 0)
+    {
+        // Process exists and we have permission to signal it.
+        return true;
+    }
+    return errno != ESRCH;
+}
+
 #ifdef __APPLE__
 ssize_t OSService::listxattr(const char* path, char* buf, size_t size) const noexcept
 {
@@ -487,7 +557,69 @@ int OSService::removexattr(const char* path, const char* name) const noexcept
     auto rc = ::removexattr(norm_path(path).c_str(), name, XATTR_NOFOLLOW);
     return rc < 0 ? -errno : rc;
 }
-#endif    // __APPLE__
+#elif __has_include(<sys/xattr.h>)
+ssize_t OSService::listxattr(const char* path, char* buf, size_t size) const noexcept
+{
+    auto rc = ::llistxattr(norm_path(path).c_str(), buf, size);
+    return rc < 0 ? -errno : rc;
+}
+
+ssize_t
+OSService::getxattr(const char* path, const char* name, void* buf, size_t size) const noexcept
+{
+    auto rc = ::lgetxattr(norm_path(path).c_str(), name, buf, size);
+    return rc < 0 ? -errno : rc;
+}
+
+int OSService::setxattr(
+    const char* path, const char* name, void* buf, size_t size, int flags) const noexcept
+{
+    auto rc = ::lsetxattr(norm_path(path).c_str(), name, buf, size, flags);
+    return rc < 0 ? -errno : rc;
+}
+
+int OSService::removexattr(const char* path, const char* name) const noexcept
+{
+    auto rc = ::lremovexattr(norm_path(path).c_str(), name);
+    return rc < 0 ? -errno : rc;
+}
+#else
+ssize_t OSService::listxattr(const char* path, char* buf, size_t size) const noexcept
+{
+    return -ENOSYS;
+}
+
+ssize_t
+OSService::getxattr(const char* path, const char* name, void* buf, size_t size) const noexcept
+{
+    return -ENOSYS;
+}
+
+int OSService::setxattr(
+    const char* path, const char* name, void* buf, size_t size, int flags) const noexcept
+{
+    return -ENOSYS;
+}
+
+int OSService::removexattr(const char* path, const char* name) const noexcept { return -ENOSYS; }
+#endif
+
+unsigned OSService::get_cmd_for_query_ioctl() noexcept { return _IOR('s', 1, unsigned); }
+unsigned OSService::get_cmd_for_trigger_unmount_ioctl() noexcept { return _IO('s', 2); }
+bool OSService::query_if_mounted_by_ioctl() const
+{
+    unsigned magic = 0;
+    return ioctl(m_dir_fd, get_cmd_for_query_ioctl(), &magic) == 0
+        && magic == get_magic_for_mounted_status();
+}
+void OSService::trigger_unmount_by_ioctl() const
+{
+    if (ioctl(m_dir_fd, get_cmd_for_trigger_unmount_ioctl()) < 0)
+    {
+        THROW_POSIX_EXCEPTION(
+            errno, absl::StrFormat("ioctl(%d, %d)", m_dir_fd, get_cmd_for_trigger_unmount_ioctl()));
+    }
+}
 
 void OSService::read_password_no_confirmation(const char* prompt,
                                               CryptoPP::AlignedSecByteBlock* output)
@@ -559,7 +691,7 @@ void OSService::read_password_with_confirmation(const char* prompt,
         throw_runtime_error("Password mismatch");
 }
 
-void OSService::enter_background() { daemon(true, false); }
+pid_t OSService::get_current_process_id() { return getpid(); }
 
 // These two overloads are used to distinguish the GNU and XSI version of strerror_r
 
@@ -600,6 +732,218 @@ std::unique_ptr<const char, void (*)(const char*)> get_type_name(const std::exce
     if (demangled)
         return {demangled, [](const char* ptr) { free((void*)ptr); }};
     return {name, [](const char*) { /* no op */ }};
+}
+
+class POSIXChildProcess final : public OSService::ChildProcess
+{
+private:
+    pid_t m_pid;
+
+public:
+    explicit POSIXChildProcess(pid_t pid) : m_pid(pid)
+    {
+        if (m_pid <= 0)
+        {
+            throwInvalidArgumentException(
+                absl::StrFormat("Invalid PID %d for POSIXChildProcess", m_pid));
+        }
+    }
+
+    ~POSIXChildProcess() override = default;
+
+    std::optional<int> exit_code() override
+    {
+        if (m_pid <= 0)
+        {
+            // PID was invalid or process already fully handled/error state
+            return {};
+        }
+
+        int status;
+        pid_t result = ::waitpid(m_pid, &status, WNOHANG);
+
+        if (result == 0)
+        {
+            // Child is still running
+            return {};
+        }
+        else if (result == m_pid)
+        {
+            // Child has terminated
+            if (WIFEXITED(status))
+            {
+                return WEXITSTATUS(status);
+            }
+            else if (WIFSIGNALED(status))
+            {
+                return 128 + WTERMSIG(status);
+            }
+            else
+            {
+                return -1;    // Indicate an error
+            }
+        }
+        else    // result == -1
+        {
+            // Error in waitpid
+            if (errno == ECHILD)
+            {
+                // Child process does not exist (e.g., already reaped by another call/thread, or
+                // invalid PID) We can't get the exit code if we didn't reap it. Mark PID as invalid
+                // to prevent further attempts.
+                m_pid = -1;    // Or some other indicator that it's no longer valid to wait on.
+                return {};     // Exit code is unavailable
+            }
+            // Other errors (e.g., EINTR, though WNOHANG makes it less critical)
+            // Status is currently unavailable.
+            return {};
+        }
+    }
+};
+
+std::unique_ptr<OSService::ChildProcess>
+OSService::execute_child_process_with_data(absl::Span<const std::string_view> args,
+                                           std::string_view stdin_data)
+{
+    if (args.empty())
+    {
+        throwInvalidArgumentException("Empty argument list");
+    }
+
+    std::vector<std::string> c_argv_storage;
+    c_argv_storage.reserve(args.size());
+    for (const auto& sv : args)
+    {
+        c_argv_storage.emplace_back(sv);
+    }
+
+    std::vector<char*> c_argv_ptrs;
+    c_argv_ptrs.reserve(args.size() + 1);
+    for (const auto& s : c_argv_storage)
+    {
+        c_argv_ptrs.push_back(const_cast<char*>(s.c_str()));
+    }
+    c_argv_ptrs.push_back(nullptr);
+    char* const* argv_for_spawn = c_argv_ptrs.data();
+    const char* file_to_exec = argv_for_spawn[0];
+
+    pid_t pid = -1;
+    std::array<int, 2> pipefd = {-1, -1};    // pipefd[0] is read end, pipefd[1] is write end
+    posix_spawn_file_actions_t file_actions;
+    bool file_actions_initialized = false;
+    posix_spawnattr_t attr;
+    bool attr_initialized = false;
+
+    DEFER({
+        if (pipefd[0] != -1)
+            ::close(pipefd[0]);
+        if (pipefd[1] != -1)
+            ::close(pipefd[1]);
+        if (file_actions_initialized)
+            posix_spawn_file_actions_destroy(&file_actions);
+        if (attr_initialized)
+            posix_spawnattr_destroy(&attr);
+    });
+
+    if (::pipe(pipefd.data()) == -1)
+    {
+        THROW_POSIX_EXCEPTION(errno, "pipe for stdin");
+    }
+
+    if (int ret = posix_spawn_file_actions_init(&file_actions); ret != 0)
+    {
+        THROW_POSIX_EXCEPTION(ret, "posix_spawn_file_actions_init");
+    }
+    file_actions_initialized = true;
+
+    // Child: close write end of pipe
+    if (int ret = posix_spawn_file_actions_addclose(&file_actions, pipefd[1]); ret != 0)
+    {
+        THROW_POSIX_EXCEPTION(ret, "posix_spawn_file_actions_addclose (pipe write end)");
+    }
+    // Child: dup read end of pipe to stdin
+    if (int ret = posix_spawn_file_actions_adddup2(&file_actions, pipefd[0], STDIN_FILENO);
+        ret != 0)
+    {
+        THROW_POSIX_EXCEPTION(ret, "posix_spawn_file_actions_adddup2 (stdin)");
+    }
+    // Child: close original read end of pipe (it's now stdin)
+    if (int ret = posix_spawn_file_actions_addclose(&file_actions, pipefd[0]); ret != 0)
+    {
+        THROW_POSIX_EXCEPTION(ret, "posix_spawn_file_actions_addclose (pipe read end)");
+    }
+
+    if (int ret = posix_spawnattr_init(&attr); ret != 0)
+    {
+        THROW_POSIX_EXCEPTION(ret, "posix_spawnattr_init");
+    }
+    attr_initialized = true;
+
+    short spawn_flags = 0;
+#ifdef POSIX_SPAWN_SETSID
+    spawn_flags |= POSIX_SPAWN_SETSID;    // NOLINT(hicpp-signed-bitwise)
+#else
+    WARN_LOG("POSIX_SPAWN_SETSID not defined, child process will not get a new session ID via "
+             "posix_spawnattr_setflags.");
+#endif
+    if (spawn_flags != 0)
+    {
+        if (int ret = posix_spawnattr_setflags(&attr, spawn_flags); ret != 0)
+        {
+            THROW_POSIX_EXCEPTION(ret, "posix_spawnattr_setflags");
+        }
+    }
+
+    if (int ret = posix_spawnp(&pid, file_to_exec, &file_actions, &attr, argv_for_spawn, environ);
+        ret != 0)
+    {
+        THROW_POSIX_EXCEPTION(ret, absl::StrCat("posix_spawnp failed for ", file_to_exec));
+    }
+
+    // Parent: close read end of pipe, it's not needed by parent
+    ::close(pipefd[0]);
+    pipefd[0] = -1;
+
+    std::unique_ptr<POSIXChildProcess> child_process_obj = std::make_unique<POSIXChildProcess>(pid);
+
+    if (!stdin_data.empty())
+    {
+        const char* current_data_ptr = stdin_data.data();
+        size_t remaining_data_size = stdin_data.size();
+        while (remaining_data_size > 0)
+        {
+            ssize_t bytes_written_this_call
+                = ::write(pipefd[1], current_data_ptr, remaining_data_size);
+            if (bytes_written_this_call < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                // Error writing to pipe. Child is running. Terminate child.
+                ::kill(pid, SIGKILL);          // Send SIGKILL directly
+                ::waitpid(pid, nullptr, 0);    // Reap the killed child
+                THROW_POSIX_EXCEPTION(errno, "write to child stdin");
+            }
+            if (bytes_written_this_call == 0)
+            {
+                ::kill(pid, SIGKILL);
+                ::waitpid(pid, nullptr, 0);
+                THROW_POSIX_EXCEPTION(EPIPE, "write to child stdin wrote 0 bytes unexpectedly");
+            }
+            current_data_ptr += bytes_written_this_call;
+            remaining_data_size -= bytes_written_this_call;
+        }
+    }
+
+    // Parent: close write end of pipe, signals EOF to child.
+    ::close(pipefd[1]);
+    pipefd[1] = -1;
+
+    return child_process_obj;
+}
+
+void OSService::set_file_descriptor_in_binary_mode(int fd)
+{
+    // No-op on Unix-like systems as text/binary mode is a Windows concept.
 }
 
 const char* PATH_SEPARATOR_STRING = "/";

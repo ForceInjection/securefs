@@ -1,10 +1,12 @@
 #pragma once
 
+#include "crypto.h"
 #include "fuse_high_level_ops_base.h"
 #include "lite_stream.h"
 #include "lock_guard.h"
 #include "mystring.h"
 #include "myutils.h"
+#include "params.pb.h"
 #include "platform.h"
 #include "tags.h"
 #include "thread_local.h"
@@ -17,11 +19,10 @@
 #include <cryptopp/modes.h>
 #include <cstddef>
 #include <exception>
-#include <fruit/fruit.h>
-#include <fruit/macro.h>
 
 #include <memory>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -30,13 +31,13 @@ namespace securefs::lite_format
 constexpr std::string_view kLongNameTableFileName = ".long_names.db";
 class StreamOpener : public lite::AESGCMCryptStream::ParamCalculator
 {
-public:
-    INJECT(StreamOpener(ANNOTATED(tContentMasterKey, const key_type&) content_master_key,
-                        ANNOTATED(tPaddingMasterKey, const key_type&) padding_master_key,
-                        ANNOTATED(tBlockSize, unsigned) block_size,
-                        ANNOTATED(tIvSize, unsigned) iv_size,
-                        ANNOTATED(tMaxPaddingSize, unsigned) max_padding_size,
-                        ANNOTATED(tVerify, bool) verify))
+private:
+    StreamOpener(const key_type& content_master_key,
+                 const key_type& padding_master_key,
+                 unsigned block_size,
+                 unsigned iv_size,
+                 unsigned max_padding_size,
+                 bool verify)
         : content_master_key_(content_master_key)
         , padding_master_key_(padding_master_key)
         , block_size_(block_size)
@@ -55,6 +56,22 @@ public:
               })
     {
         validate();
+    }
+
+public:
+    StreamOpener(const StrongType<key_type, tContentMasterKey>& content_master_key,
+                 const StrongType<key_type, tPaddingMasterKey>& padding_master_key,
+                 StrongType<unsigned, tBlockSize> block_size,
+                 StrongType<unsigned, tIvSize> iv_size,
+                 StrongType<unsigned, tMaxPaddingSize> max_padding_size,
+                 StrongType<bool, tVerify> verify)
+        : StreamOpener(content_master_key.get(),
+                       padding_master_key.get(),
+                       block_size.get(),
+                       iv_size.get(),
+                       max_padding_size.get(),
+                       verify.get())
+    {
     }
 
     std::unique_ptr<securefs::lite::AESGCMCryptStream> open(std::shared_ptr<StreamBase> base);
@@ -215,12 +232,12 @@ struct NameNormalizationFlags
     bool should_case_fold;
     bool should_normalize_nfc;
     unsigned long_name_threshold;
+    std::string long_name_suffix;
 };
 
-fruit::Component<
-    fruit::Required<const NameNormalizationFlags, fruit::Annotated<tNameMasterKey, key_type>>,
-    NameTranslator>
-get_name_translator_component();
+std::shared_ptr<NameTranslator>
+make_name_translator(const NameNormalizationFlags& flags,
+                     const StrongType<key_type, tNameMasterKey>& name_master_key);
 
 class XattrVerificationException : public std::exception
 {
@@ -230,13 +247,20 @@ public:
 
 class XattrCryptor
 {
-public:
-    INJECT(XattrCryptor(ANNOTATED(tXattrMasterKey, const key_type&) key,
-                        ANNOTATED(tIvSize, unsigned) iv_size,
-                        ANNOTATED(tVerify, bool) verify))
+private:
+    XattrCryptor(const key_type& key, unsigned iv_size, bool verify)
         : crypt_([key]() { return std::make_unique<Cryptor>(key); })
         , iv_size_(iv_size)
         , verify_(verify)
+    {
+    }
+
+public:
+    // Added constructor with StrongType arguments
+    XattrCryptor(const StrongType<key_type, tXattrMasterKey>& key,
+                 StrongType<unsigned, tIvSize> iv_size,
+                 StrongType<bool, tVerify> verify)
+        : XattrCryptor(key.get(), iv_size.get(), verify.get())
     {
     }
 
@@ -268,14 +292,51 @@ private:
 
 class FuseHighLevelOps : public ::securefs::FuseHighLevelOpsBase
 {
-public:
-    INJECT(FuseHighLevelOps(::securefs::OSService& root,
-                            StreamOpener& opener,
-                            NameTranslator& name_trans,
-                            XattrCryptor& xattr))
-        : root_(root), opener_(opener), name_trans_(name_trans), xattr_(xattr)
+private:
+    FuseHighLevelOps(std::shared_ptr<::securefs::OSService> root,
+                     std::shared_ptr<StreamOpener> opener,
+                     std::shared_ptr<NameTranslator> name_trans,
+                     std::shared_ptr<XattrCryptor> xattr,
+                     const key_type& xattr_key,
+                     bool enable_xattr)
+        : root_(std::move(root))
+        , opener_(std::move(opener))
+        , name_trans_(std::move(name_trans))
+        , xattr_(std::move(xattr))
+        , enable_xattr_(enable_xattr)
+        , xattr_name_cryptor_(
+              [xattr_key]()
+              { return std::make_unique<AES_SIV>(xattr_key.data(), xattr_key.size()); })
     {
     }
+
+public:
+    // Added constructor with StrongType arguments
+    FuseHighLevelOps(std::shared_ptr<::securefs::OSService> root,
+                     std::shared_ptr<StreamOpener> opener,
+                     std::shared_ptr<NameTranslator> name_trans,
+                     std::shared_ptr<XattrCryptor> xattr,
+                     const StrongType<key_type, tXattrMasterKey>& xattr_key,
+                     StrongType<bool, tEnableXattr> enable_xattr)
+        : FuseHighLevelOps(std::move(root),
+                           std::move(opener),
+                           std::move(name_trans),
+                           std::move(xattr),
+                           xattr_key.get(),
+                           enable_xattr.get())
+    {
+    }
+
+    bool has_symlink() const override { return !is_windows(); }
+    bool has_readlink() const override { return !is_windows(); }
+    bool has_link() const override { return !is_windows(); }
+    bool has_chmod() const override { return !is_windows(); }
+    bool has_chown() const override { return !is_windows(); }
+
+    bool has_listxattr() const override { return enable_xattr_; }
+    bool has_getxattr() const override { return enable_xattr_; }
+    bool has_setxattr() const override { return enable_xattr_; }
+    bool has_removexattr() const override { return enable_xattr_; }
 
     void initialize(fuse_conn_info* info) override;
     int vstatfs(const char* path, fuse_statvfs* buf, const fuse_context* ctx) override;
@@ -345,10 +406,12 @@ public:
     int vremovexattr(const char* path, const char* name, const fuse_context* ctx) override;
 
 private:
-    ::securefs::OSService& root_;
-    StreamOpener& opener_;
-    NameTranslator& name_trans_;
-    XattrCryptor& xattr_;
+    std::shared_ptr<::securefs::OSService> root_;
+    std::shared_ptr<StreamOpener> opener_;
+    std::shared_ptr<NameTranslator> name_trans_;
+    std::shared_ptr<XattrCryptor> xattr_;
+    ThreadLocal<AES_SIV> xattr_name_cryptor_;
+    bool enable_xattr_;
     bool read_dir_plus_ = false;
 
 private:
@@ -367,4 +430,8 @@ private:
 
     std::string long_name_table_file_name(absl::string_view enc_path);
 };
+
+void change_long_name_suffix(const std::string& data_dir,
+                             DecryptedSecurefsParams& mutable_params,
+                             const std::string& new_long_name_suffix);
 }    // namespace securefs::lite_format

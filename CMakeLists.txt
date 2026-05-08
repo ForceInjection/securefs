@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.9 FATAL_ERROR)
+cmake_minimum_required(VERSION 3.10 FATAL_ERROR)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if(NOT CMAKE_CXX_STANDARD)
@@ -15,10 +15,10 @@ option(SECUREFS_ENABLE_INTEGRATION_TEST
        "Whether to run integration test over real FUSE mounts" ON)
 option(SECUREFS_USE_FUSET
        "Use FUSE-T instead of MacFUSE (only makes sense on macOS)" OFF)
-option(SECUREFS_ADDRESS_SANITIZE
-       "Enable address sanitizer during building. Mainly for development use."
-       OFF)
 option(SECUREFS_LINK_PROFILER "Enable linking with gperftools profiler" OFF)
+option(SECUREFS_ENABLE_MIMALLOC "Enable linking with mimalloc." OFF)
+option(SECUREFS_ENABLE_JEMALLOC "Enable linking with jemalloc." OFF)
+option(SECUREFS_ADDRESS_SANITIZE "Enable address sanitizer" OFF)
 project(securefs)
 enable_testing()
 
@@ -27,8 +27,8 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 if(SECUREFS_ADDRESS_SANITIZE)
-    add_compile_options(-fsanitize=address)
-    add_link_options(-fsanitize=address)
+    add_compile_options($<$<CONFIG:Debug>:-fsanitize=address>)
+    add_link_options($<$<CONFIG:Debug>:-fsanitize=address>)
 endif()
 
 if(${SECUREFS_LINK_PROFILER})
@@ -42,24 +42,47 @@ if(APPLE)
     add_compile_options(-fvisibility=hidden -fvisibility-inlines-hidden)
 endif()
 
+# Generate is_fuse_t.h based on SECUREFS_USE_FUSET option
+set(SECUREFS_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/securefs_generated)
+file(MAKE_DIRECTORY ${SECUREFS_GENERATED_DIR})
+
+if(SECUREFS_USE_FUSET)
+    set(SECUREFS_IS_FUSE_T_VALUE_FOR_HEADER "true")
+else()
+    set(SECUREFS_IS_FUSE_T_VALUE_FOR_HEADER "false")
+endif()
+
+configure_file("${CMAKE_SOURCE_DIR}/sources/is_fuse_t.h.in"
+               "${SECUREFS_GENERATED_DIR}/is_fuse_t.h" @ONLY)
+
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_SOURCE_DIR}/cmake-modules/")
 include(GetGitRevisionDescription)
 git_describe(GIT_VERSION --tags)
 configure_file(${CMAKE_SOURCE_DIR}/sources/git-version.cpp.in
-               ${CMAKE_BINARY_DIR}/git-version.cpp)
+               ${SECUREFS_GENERATED_DIR}/git-version.cpp @ONLY)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     add_compile_options(-Wthread-safety)
     if(MINGW)
         add_compile_options(-fansi-escape-codes -fcolor-diagnostics)
+    elseif(MSVC) # This implies clang-cl
+        # Disable -Winvalid-offsetof for clang-cl as it can be noisy when
+        # compiling protobuf files.
+        add_compile_options(-Wno-invalid-offsetof)
     endif()
 endif()
 
 include_directories(BEFORE sources)
 
-file(GLOB SOURCES sources/*.cpp sources/*.h ${CMAKE_BINARY_DIR}/git-version.cpp)
+file(GLOB SOURCES sources/*.cpp sources/*.h
+     ${SECUREFS_GENERATED_DIR}/git-version.cpp)
 file(GLOB TEST_SOURCES test/*.h test/*.cpp)
 add_library(securefs-static STATIC ${SOURCES})
+
+# Add generated headers directory for is_fuse_t.h to securefs-static's include
+# directories
+target_include_directories(securefs-static
+                           PUBLIC $<BUILD_INTERFACE:${SECUREFS_GENERATED_DIR}>)
 
 if(WIN32)
     add_executable(securefs main.cpp securefs.manifest)
@@ -85,10 +108,11 @@ target_link_libraries(
            absl::flat_hash_map
            absl::strings
            absl::str_format
-           absl::span)
+           absl::span
+           absl::failure_signal_handler)
 add_library(securefs-proto OBJECT protos/params.proto)
 target_link_libraries(securefs-proto PUBLIC protobuf::libprotobuf)
-set(PROTO_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+set(PROTO_BINARY_DIR "${SECUREFS_GENERATED_DIR}")
 target_include_directories(securefs-proto
                            PUBLIC "$<BUILD_INTERFACE:${PROTO_BINARY_DIR}>")
 protobuf_generate(TARGET securefs-proto IMPORT_DIRS "protos" PROTOC_OUT_DIR
@@ -120,12 +144,30 @@ else()
 
 endif()
 
-find_library(FRUIT_LIBRARY NAMES fruit)
-target_link_libraries(securefs-static PUBLIC ${FRUIT_LIBRARY})
+if(SECUREFS_ENABLE_MIMALLOC)
+    find_package(mimalloc CONFIG REQUIRED)
+    target_link_libraries(
+        securefs-static
+        PUBLIC $<IF:$<TARGET_EXISTS:mimalloc-static>,mimalloc-static,mimalloc>)
+endif()
+
+if(SECUREFS_ENABLE_JEMALLOC)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(JEMALLOC jemalloc REQUIRED)
+    target_include_directories(securefs-static SYSTEM
+                               PUBLIC ${JEMALLOC_INCLUDE_DIRS})
+    target_link_libraries(securefs-static PUBLIC ${JEMALLOC_LDFLAGS})
+endif()
 
 if(UNIX)
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(FUSE fuse REQUIRED)
+
+    if(SECUREFS_USE_FUSET)
+        pkg_check_modules(FUSE fuse-t REQUIRED)
+    else()
+        pkg_check_modules(FUSE fuse REQUIRED)
+    endif()
+
     target_include_directories(securefs-static SYSTEM AFTER
                                PUBLIC ${FUSE_INCLUDE_DIRS})
     target_link_libraries(securefs-static PUBLIC ${FUSE_LDFLAGS})

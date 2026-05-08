@@ -1,5 +1,6 @@
 #pragma once
 
+#include "crypto.h"
 #include "exceptions.h"
 #include "myutils.h"
 #include "object.h"
@@ -13,7 +14,6 @@
 #include <cryptopp/gcm.h>
 #include <cryptopp/osrng.h>
 #include <cryptopp/rng.h>
-#include <fruit/macro.h>
 
 #include <atomic>
 #include <chrono>
@@ -49,15 +49,20 @@ private:
     std::shared_ptr<HeaderBase> m_header ABSL_GUARDED_BY(*this);
     const id_type m_id{};
     std::atomic<uint32_t> m_flags[NUM_FLAGS]{};
-    std::atomic<uint64_t> parent_ino{};
     fuse_timespec m_atime ABSL_GUARDED_BY(*this){}, m_mtime ABSL_GUARDED_BY(*this){},
         m_ctime ABSL_GUARDED_BY(*this){}, m_birthtime ABSL_GUARDED_BY(*this){};
     std::shared_ptr<FileStream>
         m_data_stream ABSL_GUARDED_BY(*this){}, m_meta_stream ABSL_GUARDED_BY(*this){};
     CryptoPP::GCM<CryptoPP::AES>::Encryption m_xattr_enc ABSL_GUARDED_BY(*this){};
     CryptoPP::GCM<CryptoPP::AES>::Decryption m_xattr_dec ABSL_GUARDED_BY(*this){};
+    std::optional<AES_SIV> m_xattr_name_cryptor ABSL_GUARDED_BY(*this){};
+
     bool m_dirty ABSL_GUARDED_BY(*this){};
     const bool m_check{}, m_store_time{};
+
+    // The parent_id is only used during mounting time. It doesn't get stored.
+    id_type parent_id ABSL_GUARDED_BY(parent_id_mutex){};
+    mutable absl::Mutex parent_id_mutex;
 
 private:
     void read_header() ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this);
@@ -137,7 +142,7 @@ public:
         return "unknown";
     }
 
-public:
+private:
     explicit FileBase(std::shared_ptr<FileStream> data_stream,
                       std::shared_ptr<FileStream> meta_stream,
                       const key_type& key_,
@@ -147,6 +152,28 @@ public:
                       unsigned iv_size,
                       unsigned max_padding_size,
                       bool store_time);
+
+public:
+    explicit FileBase(std::shared_ptr<FileStream> data_stream,
+                      std::shared_ptr<FileStream> meta_stream,
+                      const StrongType<key_type, tMasterKey>& key_,
+                      const id_type& id_,
+                      StrongType<bool, tVerify> check,
+                      StrongType<unsigned, tBlockSize> block_size,
+                      StrongType<unsigned, tIvSize> iv_size,
+                      StrongType<unsigned, tMaxPaddingSize> max_padding_size,
+                      StrongType<bool, tStoreTimeWithinFs> store_time)
+        : FileBase(std::move(data_stream),
+                   std::move(meta_stream),
+                   key_.get(),
+                   id_,
+                   check.get(),
+                   block_size.get(),
+                   iv_size.get(),
+                   max_padding_size.get(),
+                   store_time.get())
+    {
+    }
 
     virtual ~FileBase();
     DISABLE_COPY_MOVE(FileBase)
@@ -158,8 +185,17 @@ public:
     void initialize_empty(uint32_t mode, uint32_t uid, uint32_t gid)
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this);
 
-    uint64_t get_parent_ino() const noexcept { return parent_ino; }
-    void set_parent_ino(uint64_t value) noexcept { parent_ino.store(value); }
+    id_type get_parent_id() const noexcept
+    {
+        absl::MutexLock lock(&parent_id_mutex);
+        return parent_id;
+    }
+
+    void set_parent_id(const id_type& value) noexcept
+    {
+        absl::MutexLock lock(&parent_id_mutex);
+        parent_id = value;
+    }
 
     // --Begin of getters and setters for stats---
     uint32_t get_mode() const noexcept { return m_flags[0]; }
@@ -335,26 +371,7 @@ class RegularFile : public FileBase
 public:
     constexpr static int class_type() { return FileBase::REGULAR_FILE; }
 
-    INJECT(RegularFile(ASSISTED(std::shared_ptr<FileStream>) data_stream,
-                       ASSISTED(std::shared_ptr<FileStream>) meta_stream,
-                       ANNOTATED(tMasterKey, const key_type&) key_,
-                       ASSISTED(const id_type&) id_,
-                       ANNOTATED(tVerify, bool) check,
-                       ANNOTATED(tBlockSize, unsigned) block_size,
-                       ANNOTATED(tIvSize, unsigned) iv_size,
-                       ANNOTATED(tMaxPaddingSize, unsigned) max_padding_size,
-                       ANNOTATED(tStoreTimeWithinFs, bool) store_time))
-        : FileBase(std::move(data_stream),
-                   std::move(meta_stream),
-                   key_,
-                   id_,
-                   check,
-                   block_size,
-                   iv_size,
-                   max_padding_size,
-                   store_time)
-    {
-    }
+    using FileBase::FileBase;
 
     int type() const noexcept override { return class_type(); }
 
@@ -389,26 +406,7 @@ class Symlink : public FileBase
 public:
     constexpr static int class_type() { return FileBase::SYMLINK; }
 
-    INJECT(Symlink(ASSISTED(std::shared_ptr<FileStream>) data_stream,
-                   ASSISTED(std::shared_ptr<FileStream>) meta_stream,
-                   ANNOTATED(tMasterKey, const key_type&) key_,
-                   ASSISTED(const id_type&) id_,
-                   ANNOTATED(tVerify, bool) check,
-                   ANNOTATED(tBlockSize, unsigned) block_size,
-                   ANNOTATED(tIvSize, unsigned) iv_size,
-                   ANNOTATED(tMaxPaddingSize, unsigned) max_padding_size,
-                   ANNOTATED(tStoreTimeWithinFs, bool) store_time))
-        : FileBase(std::move(data_stream),
-                   std::move(meta_stream),
-                   key_,
-                   id_,
-                   check,
-                   block_size,
-                   iv_size,
-                   max_padding_size,
-                   store_time)
-    {
-    }
+    using FileBase::FileBase;
 
     int type() const noexcept override { return class_type(); }
 

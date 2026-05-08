@@ -9,6 +9,16 @@
 
 namespace securefs::trace
 {
+struct PlainRawBuffer
+{
+    const void* data;
+    size_t size;
+};
+struct RedactedRawBuffer
+{
+    const void* data;
+    size_t size;
+};
 struct WrappedFuseArg
 {
     absl::string_view name;
@@ -22,7 +32,9 @@ struct WrappedFuseArg
                  const fuse_stat*,
                  const fuse_file_info*,
                  const fuse_statvfs*,
-                 fuse_fill_dir_t>
+                 fuse_fill_dir_t,
+                 PlainRawBuffer,
+                 RedactedRawBuffer>
         value;
 };
 
@@ -59,7 +71,7 @@ public:
                                    const char* funcsig,
                                    int lineno,
                                    const std::initializer_list<WrappedFuseArg>& args,
-                                   Logger* logger = global_logger) -> decltype(func())
+                                   Logger* logger = global_logger.get()) -> decltype(func())
     {
         print_function_starts(logger, funcsig, lineno, args.begin(), args.size());
         try

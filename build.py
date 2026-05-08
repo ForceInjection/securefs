@@ -77,9 +77,15 @@ def main():
         help="Override the default vcpkg triplet",
     )
     parser.add_argument(
+        "--host_triplet",
+        default="" if os.name != "nt" else "x64-windows-static-md",
+        help="Override the default vcpkg host triplet",
+    )
+    parser.add_argument(
         "--cmake_defines",
         default=[],
-        nargs="*",
+        nargs="+",
+        action="extend",
         help="Additional CMake definitions. Example: FOO=BAR",
     )
     parser.add_argument("--build_type", default="Release", help="CMake build type")
@@ -90,6 +96,9 @@ def main():
         "--lto",
         help="Build with link time optimization. Only works on some platforms",
         action="store_true",
+    )
+    parser.add_argument(
+        "--test_timeout", help="Test time out in seconds", type=int, default=600
     )
     args = parser.parse_args()
 
@@ -108,6 +117,8 @@ def main():
         configure_args += ["-T", "ClangCL"]
     if args.triplet:
         configure_args.append("-DVCPKG_TARGET_TRIPLET=" + args.triplet)
+    if args.host_triplet:
+        configure_args.append("-DVCPKG_HOST_TRIPLET=" + args.host_triplet)
     if not args.enable_unit_test:
         configure_args.append("-DSECUREFS_ENABLE_UNIT_TEST=OFF")
     if not args.enable_integration_test:
@@ -126,7 +137,9 @@ def main():
         "cmake", "--build", ".", "--config", args.build_type, "-j", str(os.cpu_count())
     )
     if args.enable_unit_test or args.enable_integration_test:
-        check_call("ctest", "-V", "-C", args.build_type)
+        check_call(
+            "ctest", "-V", "-C", args.build_type, "--timeout", str(args.test_timeout)
+        )
     print(
         "Build succeeds. Please copy the binary somewhere in your PATH:",
         os.path.realpath("./securefs"),

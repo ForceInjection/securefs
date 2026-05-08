@@ -3,7 +3,11 @@
 #include "object.h"
 #include "platform.h"    // IWYU pragma: keep
 
+#include <absl/strings/string_view.h>
+#include <cstring>
+#include <memory>
 #include <optional>
+#include <string_view>
 
 namespace securefs
 {
@@ -15,16 +19,30 @@ struct OwnerOverride
 class FuseHighLevelOpsBase : public Object
 {
 public:
-    static fuse_operations build_ops(const FuseHighLevelOpsBase* op, bool enable_xattr);
+    static fuse_operations build_ops(const FuseHighLevelOpsBase* op);
+
+    virtual bool allow_sensitive_logging() const { return false; }
 
     virtual void initialize(fuse_conn_info* info) = 0;
+
+    virtual bool has_statfs() const { return true; }
     virtual int vstatfs(const char* path, fuse_statvfs* buf, const fuse_context* ctx) = 0;
+
+    virtual bool has_getattr() const { return true; }
     virtual int vgetattr(const char* path, fuse_stat* st, const fuse_context* ctx) = 0;
+
+    virtual bool has_fgetattr() const { return true; }
     virtual int
     vfgetattr(const char* path, fuse_stat* st, fuse_file_info* info, const fuse_context* ctx)
         = 0;
+
+    virtual bool has_opendir() const { return true; }
     virtual int vopendir(const char* path, fuse_file_info* info, const fuse_context* ctx) = 0;
+
+    virtual bool has_releasedir() const { return true; }
     virtual int vreleasedir(const char* path, fuse_file_info* info, const fuse_context* ctx) = 0;
+
+    virtual bool has_readdir() const { return true; }
     virtual int vreaddir(const char* path,
                          void* buf,
                          fuse_fill_dir_t filler,
@@ -32,11 +50,19 @@ public:
                          fuse_file_info* info,
                          const fuse_context* ctx)
         = 0;
+
+    virtual bool has_create() const { return true; }
     virtual int
     vcreate(const char* path, fuse_mode_t mode, fuse_file_info* info, const fuse_context* ctx)
         = 0;
+
+    virtual bool has_open() const { return true; }
     virtual int vopen(const char* path, fuse_file_info* info, const fuse_context* ctx) = 0;
+
+    virtual bool has_release() const { return true; }
     virtual int vrelease(const char* path, fuse_file_info* info, const fuse_context* ctx) = 0;
+
+    virtual bool has_read() const { return true; }
     virtual int vread(const char* path,
                       char* buf,
                       size_t size,
@@ -44,6 +70,8 @@ public:
                       fuse_file_info* info,
                       const fuse_context* ctx)
         = 0;
+
+    virtual bool has_write() const { return true; }
     virtual int vwrite(const char* path,
                        const char* buf,
                        size_t size,
@@ -51,26 +79,58 @@ public:
                        fuse_file_info* info,
                        const fuse_context* ctx)
         = 0;
+
+    virtual bool has_flush() const { return true; }
     virtual int vflush(const char* path, fuse_file_info* info, const fuse_context* ctx) = 0;
+
+    virtual bool has_ftruncate() const { return true; }
     virtual int
     vftruncate(const char* path, fuse_off_t len, fuse_file_info* info, const fuse_context* ctx)
         = 0;
+
+    virtual bool has_unlink() const { return true; }
     virtual int vunlink(const char* path, const fuse_context* ctx) = 0;
+
+    virtual bool has_mkdir() const { return true; }
     virtual int vmkdir(const char* path, fuse_mode_t mode, const fuse_context* ctx) = 0;
+
+    virtual bool has_rmdir() const { return true; }
     virtual int vrmdir(const char* path, const fuse_context* ctx) = 0;
+
+    virtual bool has_chmod() const { return true; }
     virtual int vchmod(const char* path, fuse_mode_t mode, const fuse_context* ctx) = 0;
+
+    virtual bool has_chown() const { return true; }
     virtual int vchown(const char* path, fuse_uid_t uid, fuse_gid_t gid, const fuse_context* ctx)
         = 0;
+
+    virtual bool has_symlink() const { return true; }
     virtual int vsymlink(const char* to, const char* from, const fuse_context* ctx) = 0;
+
+    virtual bool has_link() const { return true; }
     virtual int vlink(const char* src, const char* dest, const fuse_context* ctx) = 0;
+
+    virtual bool has_readlink() const { return true; }
     virtual int vreadlink(const char* path, char* buf, size_t size, const fuse_context* ctx) = 0;
+
+    virtual bool has_rename() const { return true; }
     virtual int vrename(const char* from, const char* to, const fuse_context* ctx) = 0;
+
+    virtual bool has_fsync() const { return true; }
     virtual int
     vfsync(const char* path, int datasync, fuse_file_info* info, const fuse_context* ctx)
         = 0;
+
+    virtual bool has_truncate() const { return true; }
     virtual int vtruncate(const char* path, fuse_off_t len, const fuse_context* ctx) = 0;
+
+    virtual bool has_utimens() const { return true; }
     virtual int vutimens(const char* path, const fuse_timespec* ts, const fuse_context* ctx) = 0;
+
+    virtual bool has_listxattr() const { return true; }
     virtual int vlistxattr(const char* path, char* list, size_t size, const fuse_context* ctx) = 0;
+
+    virtual bool has_getxattr() const { return true; }
     virtual int vgetxattr(const char* path,
                           const char* name,
                           char* value,
@@ -78,6 +138,8 @@ public:
                           uint32_t position,
                           const fuse_context* ctx)
         = 0;
+
+    virtual bool has_setxattr() const { return true; }
     virtual int vsetxattr(const char* path,
                           const char* name,
                           const char* value,
@@ -86,10 +148,24 @@ public:
                           uint32_t position,
                           const fuse_context* ctx)
         = 0;
+
+    virtual bool has_removexattr() const { return true; }
     virtual int vremovexattr(const char* path, const char* name, const fuse_context* ctx) = 0;
+
     virtual bool has_getpath() const { return false; }
     virtual int vgetpath(
         const char* path, char* buf, size_t size, fuse_file_info* info, const fuse_context* ctx)
+    {
+        return -ENOSYS;
+    }
+    virtual bool has_ioctl() const { return false; }
+    virtual int vioctl(const char*,
+                       int cmd,
+                       void* arg,
+                       struct fuse_file_info* fi,
+                       unsigned int flags,
+                       void* data,
+                       const fuse_context* ctx)
     {
         return -ENOSYS;
     }
@@ -126,13 +202,162 @@ private:
     static int static_listxattr(const char* path, char* list, size_t size);
     static int static_getxattr(
         const char* path, const char* name, char* value, size_t size, uint32_t position);
+    static int static_getxattr(const char* path, const char* name, char* value, size_t size)
+    {
+        return static_getxattr(path, name, value, size, 0);
+    }
     static int static_setxattr(const char* path,
                                const char* name,
                                const char* value,
                                size_t size,
                                int flags,
                                uint32_t position);
+    static int
+    static_setxattr(const char* path, const char* name, const char* value, size_t size, int flags)
+    {
+        return static_setxattr(path, name, value, size, flags, 0);
+    }
     static int static_removexattr(const char* path, const char* name);
     static int static_getpath(const char* path, char* buf, size_t size, fuse_file_info* info);
+    static int static_ioctl(const char* path,
+                            int cmd,
+                            void* arg,
+                            struct fuse_file_info* fi,
+                            unsigned int flags,
+                            void* data);
 };
+
+class DelegateFuseHighLevelOps : public FuseHighLevelOpsBase
+{
+public:
+    explicit DelegateFuseHighLevelOps(std::shared_ptr<FuseHighLevelOpsBase> delegate);
+
+    bool allow_sensitive_logging() const override;
+    void initialize(fuse_conn_info* info) override;
+    bool has_statfs() const override;
+    int vstatfs(const char* path, fuse_statvfs* buf, const fuse_context* ctx) override;
+    bool has_getattr() const override;
+    int vgetattr(const char* path, fuse_stat* st, const fuse_context* ctx) override;
+    bool has_fgetattr() const override;
+    int vfgetattr(const char* path,
+                  fuse_stat* st,
+                  fuse_file_info* info,
+                  const fuse_context* ctx) override;
+    bool has_opendir() const override;
+    int vopendir(const char* path, fuse_file_info* info, const fuse_context* ctx) override;
+    bool has_releasedir() const override;
+    int vreleasedir(const char* path, fuse_file_info* info, const fuse_context* ctx) override;
+    bool has_readdir() const override;
+    int vreaddir(const char* path,
+                 void* buf,
+                 fuse_fill_dir_t filler,
+                 fuse_off_t off,
+                 fuse_file_info* info,
+                 const fuse_context* ctx) override;
+    bool has_create() const override;
+    int vcreate(const char* path,
+                fuse_mode_t mode,
+                fuse_file_info* info,
+                const fuse_context* ctx) override;
+    bool has_open() const override;
+    int vopen(const char* path, fuse_file_info* info, const fuse_context* ctx) override;
+    bool has_release() const override;
+    int vrelease(const char* path, fuse_file_info* info, const fuse_context* ctx) override;
+    bool has_read() const override;
+    int vread(const char* path,
+              char* buf,
+              size_t size,
+              fuse_off_t offset,
+              fuse_file_info* info,
+              const fuse_context* ctx) override;
+    bool has_write() const override;
+    int vwrite(const char* path,
+               const char* buf,
+               size_t size,
+               fuse_off_t offset,
+               fuse_file_info* info,
+               const fuse_context* ctx) override;
+    bool has_flush() const override;
+    int vflush(const char* path, fuse_file_info* info, const fuse_context* ctx) override;
+    bool has_ftruncate() const override;
+    int vftruncate(const char* path,
+                   fuse_off_t len,
+                   fuse_file_info* info,
+                   const fuse_context* ctx) override;
+    bool has_unlink() const override;
+    int vunlink(const char* path, const fuse_context* ctx) override;
+    bool has_mkdir() const override;
+    int vmkdir(const char* path, fuse_mode_t mode, const fuse_context* ctx) override;
+    bool has_rmdir() const override;
+    int vrmdir(const char* path, const fuse_context* ctx) override;
+    bool has_chmod() const override;
+    int vchmod(const char* path, fuse_mode_t mode, const fuse_context* ctx) override;
+    bool has_chown() const override;
+    int vchown(const char* path, fuse_uid_t uid, fuse_gid_t gid, const fuse_context* ctx) override;
+    bool has_symlink() const override;
+    int vsymlink(const char* to, const char* from, const fuse_context* ctx) override;
+    bool has_link() const override;
+    int vlink(const char* src, const char* dest, const fuse_context* ctx) override;
+    bool has_readlink() const override;
+    int vreadlink(const char* path, char* buf, size_t size, const fuse_context* ctx) override;
+    bool has_rename() const override;
+    int vrename(const char* from, const char* to, const fuse_context* ctx) override;
+    bool has_fsync() const override;
+    int
+    vfsync(const char* path, int datasync, fuse_file_info* info, const fuse_context* ctx) override;
+    bool has_truncate() const override;
+    int vtruncate(const char* path, fuse_off_t len, const fuse_context* ctx) override;
+    bool has_utimens() const override;
+    int vutimens(const char* path, const fuse_timespec* ts, const fuse_context* ctx) override;
+    bool has_listxattr() const override;
+    int vlistxattr(const char* path, char* list, size_t size, const fuse_context* ctx) override;
+    bool has_getxattr() const override;
+    int vgetxattr(const char* path,
+                  const char* name,
+                  char* value,
+                  size_t size,
+                  uint32_t position,
+                  const fuse_context* ctx) override;
+    bool has_setxattr() const override;
+    int vsetxattr(const char* path,
+                  const char* name,
+                  const char* value,
+                  size_t size,
+                  int flags,
+                  uint32_t position,
+                  const fuse_context* ctx) override;
+    bool has_removexattr() const override;
+    int vremovexattr(const char* path, const char* name, const fuse_context* ctx) override;
+    bool has_getpath() const override;
+    int vgetpath(const char* path,
+                 char* buf,
+                 size_t size,
+                 fuse_file_info* info,
+                 const fuse_context* ctx) override;
+    bool has_ioctl() const override;
+    int vioctl(const char* path,
+               int cmd,
+               void* arg,
+               struct fuse_file_info* fi,
+               unsigned int flags,
+               void* data,
+               const fuse_context* ctx) override;
+
+protected:
+    std::shared_ptr<FuseHighLevelOpsBase> delegate_;
+};
+
+class AllowSensitiveLoggingFuseHighLevelOps : public DelegateFuseHighLevelOps
+{
+public:
+    explicit AllowSensitiveLoggingFuseHighLevelOps(std::shared_ptr<FuseHighLevelOpsBase> delegate);
+
+    bool allow_sensitive_logging() const override;
+};
+
+std::shared_ptr<FuseHighLevelOpsBase>
+wrap_as_unmountable_fuse(std::shared_ptr<FuseHighLevelOpsBase> ops);
+
+bool is_mounted_by_fuse(std::string_view path);
+void trigger_unmount_by_fuse(std::string_view path);
 }    // namespace securefs

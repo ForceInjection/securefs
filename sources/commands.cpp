@@ -6,7 +6,9 @@
 #include "full_format.h"
 #include "fuse2_workaround.h"
 #include "fuse_high_level_ops_base.h"
+#include "fuse_hook.h"
 #include "git-version.h"
+#include "internal_mount.h"
 #include "lite_format.h"
 #include "lock_enabled.h"
 #include "logger.h"
@@ -21,16 +23,18 @@
 #include <absl/strings/match.h>
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_format.h>
+#include <absl/synchronization/mutex.h>
+#include <absl/time/time.h>
 #include <argon2.h>
+#include <chrono>
 #include <cryptopp/cpu.h>
 #include <cryptopp/hmac.h>
 #include <cryptopp/osrng.h>
 #include <cryptopp/scrypt.h>
 #include <cryptopp/secblock.h>
-#include <fruit/component.h>
-#include <fruit/fruit.h>
-#include <fruit/fruit_forward_decls.h>
 #include <google/protobuf/util/json_util.h>
+#include <optional>
+#include <sys/stat.h>
 #include <tclap/CmdLine.h>
 #include <tclap/SwitchArg.h>
 #include <tclap/ValueArg.h>
@@ -46,6 +50,7 @@
 #include <string.h>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <typeinfo>
 #include <utility>
 #include <vector>
@@ -255,6 +260,15 @@ private:
         128,
         "integer",
         cmdline()};
+    TCLAP::ValueArg<std::string> long_name_suffix_arg{
+        "",
+        "long-name-suffix",
+        "(For lite format only) The suffix to append to the encrypted names to indicate its real "
+        "name is in DB.",
+        false,
+        ".ll",
+        "integer",
+        cmdline()};
     TCLAP::ValueArg<std::string> case_handling{
         "",
         "case",
@@ -309,6 +323,8 @@ public:
                 params.mutable_lite_format_params()->set_long_name_threshold(
                     long_name_threshold.getValue());
             }
+            params.mutable_lite_format_params()->set_long_name_suffix(
+                long_name_suffix_arg.getValue());
         }
         else if (absl::EqualsIgnoreCase(format.getValue(), "full") || format.getValue() == "2")
         {
@@ -496,6 +512,14 @@ public:
 
 class MountCommand : public CommandBase
 {
+
+public:
+    MountCommand(std::string executable_name)
+        : CommandBase(), executable_name_(std::move(executable_name))
+    {
+    }
+
+public:
 private:
 #ifdef __linux__
     static constexpr inline long kKnownFileSystemTypesWithStableInodes[] = {
@@ -517,10 +541,11 @@ private:
     SinglePasswordHolder single_pass_holder_{cmdline()};
 
     TCLAP::SwitchArg single_threaded{"s", "single", "Single threaded mode", cmdline()};
-    TCLAP::SwitchArg background{"b",
-                                "background",
-                                "Run securefs in the background (currently no effect on Windows)",
-                                cmdline()};
+    TCLAP::SwitchArg background{
+        "b",
+        "background",
+        "Spawn a child process to mount in the background (also available on Windows)",
+        cmdline()};
     TCLAP::SwitchArg insecure{
         "i", "insecure", "Disable all integrity verification (insecure mode)", cmdline()};
     TCLAP::SwitchArg noxattr{"x", "noxattr", "Disable built-in xattr support", cmdline()};
@@ -613,18 +638,23 @@ private:
         -1,
         "int",
         cmdline()};
+    TCLAP::SwitchArg allow_sensitive_logging{
+        "", "allow-sensitive-logging", "Allow sensitive information in logs", cmdline()};
+    TCLAP::ValueArg<int64_t> max_idle_seconds{
+        "",
+        "max-idle-seconds",
+        "Maximum idle time before the filesystem is "
+        "unmounted automatically. Default is 0 (no auto unmount).",
+        false,
+        0,
+        "int64",
+        cmdline()};
     DecryptedSecurefsParams fsparams{};
 
 private:
-    std::vector<const char*> to_c_style_args(const std::vector<std::string>& args)
-    {
-        std::vector<const char*> result(args.size());
-        std::transform(args.begin(),
-                       args.end(),
-                       result.begin(),
-                       [](const std::string& s) { return s.c_str(); });
-        return result;
-    }
+    std::string executable_name_;
+
+private:
 #ifdef _WIN32
     static bool is_letter(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
     static bool is_drive_mount(std::string_view mount_point)
@@ -636,164 +666,6 @@ private:
         return absl::StartsWith(mount_point, "\\\\") && !absl::StartsWith(mount_point, "\\\\?\\");
     }
 #endif
-
-    static std::string escape_args(const std::vector<std::string>& args)
-    {
-        std::string result;
-        for (const auto& a : args)
-        {
-            result.push_back('\"');
-            result.append(absl::Utf8SafeCEscape(a));
-            result.push_back('\"');
-            result.push_back(' ');
-        }
-        if (!result.empty())
-        {
-            result.pop_back();
-        }
-        return result;
-    }
-
-    static key_type from_byte_string(std::string_view view)
-    {
-        return key_type{reinterpret_cast<const byte*>(view.data()), view.size()};
-    }
-
-    static fruit::Component<FuseHighLevelOpsBase>
-    get_fuse_high_ops_component(const MountCommand* cmd)
-    {
-        auto internal_binder = [](DecryptedSecurefsParams::FormatSpecificParamsCase format_case)
-            -> fruit::Component<
-                fruit::Required<lite_format::FuseHighLevelOps, full_format::FuseHighLevelOps>,
-                FuseHighLevelOpsBase>
-        {
-            switch (format_case)
-            {
-            case DecryptedSecurefsParams::kLiteFormatParams:
-                return fruit::createComponent()
-                    .bind<FuseHighLevelOpsBase, lite_format::FuseHighLevelOps>();
-            case DecryptedSecurefsParams::kFullFormatParams:
-                return fruit::createComponent()
-                    .bind<FuseHighLevelOpsBase, full_format::FuseHighLevelOps>();
-            default:
-                throwInvalidArgumentException("Unknown format case");
-            }
-        };
-
-        return fruit::createComponent()
-            .bindInstance(*cmd)
-            .install(+internal_binder, cmd->fsparams.format_specific_params_case())
-            .install(::securefs::lite_format::get_name_translator_component)
-            .install(full_format::get_table_io_component,
-                     cmd->fsparams.full_format_params().legacy_file_table_io())
-            .registerProvider<lite_format::NameNormalizationFlags(const MountCommand&)>(
-                [](const MountCommand& cmd)
-                {
-                    lite_format::NameNormalizationFlags flags{};
-                    if (cmd.plain_text_names.getValue())
-                    {
-                        flags.no_op = true;
-                    }
-                    else if (cmd.normalization.getValue() == "nfc")
-                    {
-                        flags.should_normalize_nfc = true;
-                    }
-                    else if (cmd.normalization.getValue() == "casefold")
-                    {
-                        flags.should_case_fold = true;
-                    }
-                    else if (cmd.normalization.getValue() == "casefold+nfc")
-                    {
-                        flags.should_normalize_nfc = true;
-                        flags.should_case_fold = true;
-                    }
-                    else if (cmd.normalization.getValue() != "none")
-                    {
-                        throw_runtime_error("Invalid flag of --normalization: "
-                                            + cmd.normalization.getValue());
-                    }
-                    flags.long_name_threshold
-                        = cmd.fsparams.lite_format_params().long_name_threshold();
-                    return flags;
-                })
-            .registerProvider<fruit::Annotated<tVerify, bool>(const MountCommand&)>(
-                [](const MountCommand& cmd) { return !cmd.insecure.getValue(); })
-            .registerProvider<fruit::Annotated<tStoreTimeWithinFs, bool>(const MountCommand&)>(
-                [](const MountCommand& cmd)
-                { return cmd.fsparams.full_format_params().store_time(); })
-            .registerProvider<fruit::Annotated<tReadOnly, bool>(const MountCommand&)>(
-                [](const MountCommand& cmd)
-                {
-                    // TODO: Support readonly mounts.
-                    return false;
-                })
-            .bind<Directory, BtreeDirectory>()
-            .registerProvider<fruit::Annotated<tMaxPaddingSize, unsigned>(const MountCommand&)>(
-                [](const MountCommand& cmd)
-                { return cmd.fsparams.size_params().max_padding_size(); })
-            .registerProvider<fruit::Annotated<tIvSize, unsigned>(const MountCommand&)>(
-                [](const MountCommand& cmd) { return cmd.fsparams.size_params().iv_size(); })
-            .registerProvider<fruit::Annotated<tBlockSize, unsigned>(const MountCommand&)>(
-                [](const MountCommand& cmd) { return cmd.fsparams.size_params().block_size(); })
-            .registerProvider<OwnerOverride(const MountCommand&)>(
-                [](const MountCommand& cmd)
-                {
-                    OwnerOverride result{};
-                    if (cmd.uid_override.getValue() != -1)
-                    {
-                        result.uid_override = cmd.uid_override.getValue();
-                    }
-                    if (cmd.gid_override.getValue() != -1)
-                    {
-                        result.gid_override = cmd.gid_override.getValue();
-                    }
-                    return result;
-                })
-            .registerProvider<fruit::Annotated<tMasterKey, key_type>(const MountCommand&)>(
-                [](const MountCommand& cmd)
-                { return from_byte_string(cmd.fsparams.full_format_params().master_key()); })
-            .registerProvider<fruit::Annotated<tNameMasterKey, key_type>(const MountCommand&)>(
-                [](const MountCommand& cmd)
-                { return from_byte_string(cmd.fsparams.lite_format_params().name_key()); })
-            .registerProvider<fruit::Annotated<tContentMasterKey, key_type>(const MountCommand&)>(
-                [](const MountCommand& cmd)
-                { return from_byte_string(cmd.fsparams.lite_format_params().content_key()); })
-            .registerProvider<fruit::Annotated<tXattrMasterKey, key_type>(const MountCommand&)>(
-                [](const MountCommand& cmd)
-                { return from_byte_string(cmd.fsparams.lite_format_params().xattr_key()); })
-            .registerProvider<fruit::Annotated<tPaddingMasterKey, key_type>(const MountCommand&)>(
-                [](const MountCommand& cmd)
-                {
-                    if (cmd.fsparams.size_params().max_padding_size() > 0
-                        || !cmd.fsparams.lite_format_params().padding_key().empty())
-                        return from_byte_string(cmd.fsparams.lite_format_params().padding_key());
-                    return key_type();
-                })
-            .registerProvider(
-                [](const MountCommand& cmd)
-                { return new OSService(cmd.single_pass_holder_.data_dir.getValue()); })
-            .registerProvider(
-                [](const MountCommand& cmd)
-                {
-                    const auto& p = cmd.fsparams.full_format_params();
-                    if (p.case_insensitive() && p.unicode_normalization_agnostic())
-                    {
-                        return Directory::DirNameComparison{&case_uni_norm_insensitve_compare};
-                    }
-                    if (p.case_insensitive())
-                    {
-                        return Directory::DirNameComparison{&case_insensitive_compare};
-                    }
-                    if (p.unicode_normalization_agnostic())
-                    {
-                        return Directory::DirNameComparison{&uni_norm_insensitive_compare};
-                    }
-                    return Directory::DirNameComparison{&binary_compare};
-                })
-            .registerProvider<fruit::Annotated<tCaseInsensitive, bool>(const MountCommand&)>(
-                [](const MountCommand& cmd)
-                { return cmd.fsparams.full_format_params().case_insensitive(); });
-    }
 
     bool should_use_ino()
     {
@@ -826,55 +698,30 @@ private:
         throw_runtime_error("Invalid --use_ino. Must be true/false/auto.");
     }
 
-public:
-    void parse_cmdline(int argc, const char* const* argv) override
+private:
+    InternalMountData build_internal_mount_data()
     {
-        CommandBase::parse_cmdline(argc, argv);
-
-        single_pass_holder_.get_password(false);
-
-        if (global_logger && verbose.getValue())
-            global_logger->set_level(LoggingLevel::kLogVerbose);
-        if (global_logger && trace.getValue())
-            global_logger->set_level(LoggingLevel::kLogTrace);
-
-        set_lock_enabled(!noflock.getValue());
-        if (noflock.getValue() && !single_threaded.getValue())
-        {
-            WARN_LOG("Using --noflock without --single is highly dangerous");
-        }
-    }
-
-    void recreate_logger()
-    {
-        if (log.isSet())
-        {
-            auto logger = Logger::create_file_logger(log.getValue());
-            delete global_logger;
-            global_logger = logger;
-        }
-        else if (background.getValue())
-        {
-            WARN_LOG("securefs is about to enter background without a log file. You "
-                     "won't be able to inspect what goes wrong. You can remount with "
-                     "option --log instead.");
-            delete global_logger;
-            global_logger = nullptr;
-        }
-        if (global_logger && verbose.getValue())
-            global_logger->set_level(LoggingLevel::kLogVerbose);
-        if (global_logger && trace.getValue())
-            global_logger->set_level(LoggingLevel::kLogTrace);
-    }
-
-    int execute() override
-    {
-        recreate_logger();
+        InternalMountData internal_mount_data;
         if (background.getValue())
         {
-            OSService::enter_background();
+            internal_mount_data
+                .mutable_background_logging();    // Ensure this message is not empty.
+            if (global_logger)
+            {
+                internal_mount_data.mutable_background_logging()->set_logger_handle(
+                    global_logger->get_native_handle());
+            }
+            if (verbose.getValue())
+            {
+                internal_mount_data.mutable_background_logging()->set_log_level(
+                    InternalMountData::kLogVerbose);
+            }
+            if (trace.getValue())
+            {
+                internal_mount_data.mutable_background_logging()->set_log_level(
+                    InternalMountData::kLogTrace);
+            }
         }
-
         if (single_pass_holder_.data_dir.getValue() == mount_point.getValue())
         {
             WARN_LOG("Mounting a directory on itself may cause securefs to hang");
@@ -910,31 +757,61 @@ public:
                     "Config file %s does not exist. Perhaps you forget to run `create` command "
                     "first?",
                     single_pass_holder_.get_real_config_path_for_reading());
-                return 19;
+                throw;
             }
             throw;
         }
-        fsparams
+        *internal_mount_data.mutable_decrypted_params()
             = decrypt(config_content,
                       {single_pass_holder_.password.data(), single_pass_holder_.password.size()},
                       maybe_open_key_stream(single_pass_holder_.keyfile.getValue()).get());
         CryptoPP::SecureWipeBuffer(single_pass_holder_.password.data(),
                                    single_pass_holder_.password.size());
 
-        try
+        // Populate mount_options from TCL Args
         {
-            int fd_limit = OSService::raise_fd_limit();
-            VERBOSE_LOG("Raising the number of file descriptor limit to %d", fd_limit);
-        }
-        catch (const std::exception& e)
-        {
-            WARN_LOG("Failure to raise the maximum file descriptor limit (%s: %s)",
-                     get_type_name(e).get(),
-                     e.what());
+            auto* mount_options = internal_mount_data.mutable_mount_options();
+            // read_only is always false for now (see tReadOnly provider)
+            mount_options->set_read_only(false);
+            mount_options->set_disable_verification(insecure.getValue());
+            if (uid_override.getValue() != -1)
+                mount_options->set_uid_override(uid_override.getValue());
+            if (gid_override.getValue() != -1)
+                mount_options->set_gid_override(gid_override.getValue());
+            // enable_xattr logic matches tEnableXattr provider
+            bool enable_xattr = true;
+            if (is_windows() || noxattr.getValue())
+            {
+                enable_xattr = false;
+            }
+            else
+            {
+                auto rc = OSService::get_default().listxattr(
+                    single_pass_holder_.data_dir.getValue().c_str(), nullptr, 0);
+                if (rc < 0)
+                    enable_xattr = false;
+            }
+            mount_options->set_enable_xattr(enable_xattr);
+            // case_fold and unicode_normalize_nfc from normalization arg
+            if (plain_text_names.getValue())
+            {
+                mount_options->set_plain_text_names(true);
+            }
+            else
+            {
+                mount_options->set_plain_text_names(false);
+                if (normalization.getValue() == "casefold"
+                    || normalization.getValue() == "casefold+nfc")
+                    mount_options->set_case_fold(true);
+                if (normalization.getValue() == "nfc" || normalization.getValue() == "casefold+nfc")
+                    mount_options->set_unicode_normalize_nfc(true);
+            }
+            mount_options->set_allow_sensitive_logging(allow_sensitive_logging.getValue());
+            mount_options->set_max_idle_seconds(max_idle_seconds.getValue());
         }
 
         std::vector<std::string> fuse_args{
-            "securefs",
+            executable_name_,
             "-o",
             "hard_remove",
             "-o",
@@ -1018,32 +895,66 @@ public:
         if (!network_mount)
 #endif
             fuse_args.emplace_back(mount_point.getValue());
+        internal_mount_data.mutable_fuse_args()->Assign(fuse_args.begin(), fuse_args.end());
+        internal_mount_data.set_data_dir(single_pass_holder_.data_dir.getValue());
+        return internal_mount_data;
+    }
 
-        fruit::Injector<FuseHighLevelOpsBase> injector(get_fuse_high_ops_component, this);
+    void parse_cmdline(int argc, const char* const* argv) override
+    {
+        CommandBase::parse_cmdline(argc, argv);
 
-        bool native_xattr = !noxattr.getValue();
-#ifdef __APPLE__
-        if (native_xattr)
+        single_pass_holder_.get_password(false);
+
+        if (global_logger && verbose.getValue())
+            global_logger->set_level(LoggingLevel::kLogVerbose);
+        if (global_logger && trace.getValue())
+            global_logger->set_level(LoggingLevel::kLogTrace);
+
+        set_lock_enabled(!noflock.getValue());
+        if (noflock.getValue() && !single_threaded.getValue())
         {
-            auto rc = OSService::get_default().listxattr(
-                single_pass_holder_.data_dir.getValue().c_str(), nullptr, 0);
-            if (rc < 0)
-            {
-                absl::FPrintF(stderr,
-                              "Warning: the filesystem under %s has no extended attribute "
-                              "support.\nXattr is disabled\n",
-                              single_pass_holder_.data_dir.getValue());
-                native_xattr = false;
-            }
+            WARN_LOG("Using --noflock without --single is highly dangerous");
         }
-#endif
-        auto high_level_ops = injector.get<FuseHighLevelOpsBase*>();
-        auto fuse_callbacks = FuseHighLevelOpsBase::build_ops(high_level_ops, native_xattr);
-        VERBOSE_LOG("Calling fuse_main with arguments: %s", escape_args(fuse_args));
-        return my_fuse_main(static_cast<int>(fuse_args.size()),
-                            const_cast<char**>(to_c_style_args(fuse_args).data()),
-                            &fuse_callbacks,
-                            high_level_ops);
+    }
+
+    void recreate_logger()
+    {
+        if (log.isSet())
+        {
+            global_logger = Logger::create_file_logger(log.getValue());
+        }
+        if (global_logger && verbose.getValue())
+            global_logger->set_level(LoggingLevel::kLogVerbose);
+        if (global_logger && trace.getValue())
+            global_logger->set_level(LoggingLevel::kLogTrace);
+    }
+
+    int execute() override
+    {
+        recreate_logger();
+        InternalMountData internal_mount_data = build_internal_mount_data();
+        if (!background.getValue())
+            return internal_mount(internal_mount_data);
+
+        std::array<std::string_view, 2> args = {executable_name_, "protomount"};
+        auto child = OSService::execute_child_process_with_data(
+            args, internal_mount_data.SerializeAsString());
+        while (true)
+        {
+            if (is_mounted_by_fuse(mount_point.getValue()))
+            {
+                return 0;
+            }
+            auto exit_code = child->exit_code();
+            if (exit_code.has_value())
+            {
+                ERROR_LOG("Child process for mounting unexpectedly exited with code %d",
+                          *exit_code);
+                return *exit_code ? *exit_code : -1;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
     }
 
     const char* long_name() const noexcept override { return "mount"; }
@@ -1197,6 +1108,15 @@ class MigrateLongNameCommand : public CommandBase
 private:
     SinglePasswordHolder single_pass_holder_{cmdline()};
     Argon2idArgsHolder argon2{cmdline()};
+    TCLAP::ValueArg<std::string> long_name_suffix_arg{
+        "",
+        "long-name-suffix",
+        "(For lite format only) The suffix to append to the encrypted names to indicate its real "
+        "name is in DB.",
+        false,
+        ".ll",
+        "integer",
+        cmdline()};
 
     static constexpr size_t kDefaultLongNameThreshold = 128;
 
@@ -1226,30 +1146,35 @@ public:
         }
         if (params.lite_format_params().long_name_threshold() > 0)
         {
-            WARN_LOG("Already supports long name.");
-            return 0;
-        }
-        size_t max_filename_length = 0;
-        OSService::get_default().recursive_traverse(
-            single_pass_holder_.data_dir.getValue(),
-            [&](const std::string& dir, const std::string& name, int type)
-            {
-                if (type == S_IFLNK)
-                {
-                    throw_runtime_error("Cannot migrate when symbolic links are present.");
-                }
-                max_filename_length = std::max(max_filename_length, name.size());
-            });
-        size_t threshold;
-        if (max_filename_length < (kDefaultLongNameThreshold + 16) * 8 / 5)
-        {
-            threshold = kDefaultLongNameThreshold;
+            lite_format::change_long_name_suffix(
+                single_pass_holder_.data_dir.getValue(), params, long_name_suffix_arg.getValue());
         }
         else
         {
-            threshold = max_filename_length * 5 / 8 - 16;
+            size_t max_filename_length = 0;
+            OSService::get_default().recursive_traverse(
+                single_pass_holder_.data_dir.getValue(),
+                [&](const std::string& dir, const std::string& name, int type)
+                {
+                    if (type == S_IFLNK)
+                    {
+                        throw_runtime_error("Cannot migrate when symbolic links are present.");
+                    }
+                    max_filename_length = std::max(max_filename_length, name.size());
+                });
+            size_t threshold;
+            if (max_filename_length < (kDefaultLongNameThreshold + 16) * 8 / 5)
+            {
+                threshold = kDefaultLongNameThreshold;
+            }
+            else
+            {
+                threshold = max_filename_length * 5 / 8 - 16;
+            }
+            params.mutable_lite_format_params()->set_long_name_threshold(threshold);
+            params.mutable_lite_format_params()->set_long_name_suffix(
+                long_name_suffix_arg.getValue());
         }
-        params.mutable_lite_format_params()->set_long_name_threshold(threshold);
         auto encrypted_data
             = encrypt(params,
                       argon2.to_params(),
@@ -1266,6 +1191,29 @@ public:
         stream.reset();
         OSService::get_default().rename(tmp_path, real_config_path);
         return 0;
+    }
+};
+
+class ProtoMountCommand : public CommandBase
+{
+public:
+    const char* long_name() const noexcept override { return "protomount"; }
+    char short_name() const noexcept override { return 0; }
+    const char* help_message() const noexcept override
+    {
+        return "Internal only command to mount by protobuf message";
+    }
+    bool is_hidden() const noexcept override { return true; }
+    int execute() override
+    {
+        OSService::set_file_descriptor_in_binary_mode(0);
+        InternalMountData internal_mount_data;
+        if (!internal_mount_data.ParseFromFileDescriptor(0))
+        {
+            ERROR_LOG("Failed to parse internal_mount_data from STDIN");
+            return -1;
+        }
+        return internal_mount(internal_mount_data);
     }
 };
 
@@ -1292,6 +1240,10 @@ public:
               stdout);
         for (auto c : commands)
         {
+            if (c->is_hidden())
+            {
+                continue;
+            }
             if (c->short_name())
                 absl::PrintF("## %s (short name: %c)\n", c->long_name(), c->short_name());
             else
@@ -1318,14 +1270,11 @@ public:
             for (auto&& pair : prioritizedArgs)
             {
                 TCLAP::Arg* arg = pair.second;
+                if (auto a = dynamic_cast<TCLAP::UnlabeledValueArg<std::string>*>(arg); a)
                 {
-                    auto a = dynamic_cast<TCLAP::UnlabeledValueArg<std::string>*>(arg);
-                    if (a)
-                    {
-                        absl::PrintF(
-                            "- **%s**: (*positional*) %s\n", a->getName(), a->getDescription());
-                        continue;
-                    }
+                    absl::PrintF(
+                        "- **%s**: (*positional*) %s\n", a->getName(), a->getDescription());
+                    continue;
                 }
                 if (arg->getName() == "ignore_rest" || arg->getName() == "version"
                     || arg->getName() == "help")
@@ -1340,63 +1289,96 @@ public:
                 }
                 absl::PrintF("**%s%s**", arg->nameStartString(), arg->getName());
                 absl::PrintF(": %s. ", arg->getDescription());
+                if (auto a = dynamic_cast<TCLAP::SwitchArg*>(arg); a)
                 {
-                    auto a = dynamic_cast<TCLAP::SwitchArg*>(arg);
-                    if (a)
+                    if (a->getValue())
                     {
-                        if (a->getValue())
-                        {
-                            fputs("*This is a switch arg. Default: true.*\n", stdout);
-                        }
-                        else
-                        {
-                            fputs("*This is a switch arg. Default: false.*\n", stdout);
-                        }
-                        continue;
+                        fputs("*This is a switch arg. Default: true.*\n", stdout);
                     }
+                    else
+                    {
+                        fputs("*This is a switch arg. Default: false.*\n", stdout);
+                    }
+                    continue;
                 }
+                if (auto a = dynamic_cast<TCLAP::ValueArg<std::string>*>(arg); a)
                 {
-                    auto a = dynamic_cast<TCLAP::ValueArg<std::string>*>(arg);
-                    if (a)
+                    if (a->getValue().empty())
                     {
-                        if (a->getValue().empty())
-                        {
-                            fputs("*Unset by default.*\n", stdout);
-                        }
-                        else
-                        {
-                            absl::PrintF("*Default: %s.*\n", a->getValue());
-                        }
-                        continue;
+                        fputs("*Unset by default.*\n", stdout);
                     }
+                    else
+                    {
+                        absl::PrintF("*Default: %s.*\n", a->getValue());
+                    }
+                    continue;
                 }
+                if (auto a = dynamic_cast<TCLAP::ValueArg<unsigned>*>(arg); a)
                 {
-                    auto a = dynamic_cast<TCLAP::ValueArg<unsigned>*>(arg);
-                    if (a)
-                    {
-                        absl::PrintF("*Default: %u.*\n", a->getValue());
-                        continue;
-                    }
+                    absl::PrintF("*Default: %u.*\n", a->getValue());
+                    continue;
                 }
+                if (auto a = dynamic_cast<TCLAP::ValueArg<int>*>(arg); a)
                 {
-                    auto a = dynamic_cast<TCLAP::ValueArg<int>*>(arg);
-                    if (a)
-                    {
-                        absl::PrintF("*Default: %d.*\n", a->getValue());
-                        continue;
-                    }
+                    absl::PrintF("*Default: %d.*\n", a->getValue());
+                    continue;
                 }
+                if (auto a = dynamic_cast<TCLAP::ValueArg<int64_t>*>(arg); a)
                 {
-                    auto a = dynamic_cast<TCLAP::MultiArg<std::string>*>(arg);
-                    if (a)
-                    {
-                        fputs("*This option can be specified multiple times.*\n", stdout);
-                        continue;
-                    }
+                    absl::PrintF("*Default: %d.*\n", a->getValue());
+                    continue;
+                }
+                if (auto a = dynamic_cast<TCLAP::ValueArg<uint64_t>*>(arg); a)
+                {
+                    absl::PrintF("*Default: %d.*\n", a->getValue());
+                    continue;
+                }
+                if (auto a = dynamic_cast<TCLAP::MultiArg<std::string>*>(arg); a)
+                {
+                    fputs("*This option can be specified multiple times.*\n", stdout);
+                    continue;
                 }
                 throw_runtime_error(std::string("Unknown type of arg ") + typeid(*arg).name());
             }
         }
+        return 0;
+    }
+};
+
+class IsMountCommand : public CommandBase
+{
+private:
+    TCLAP::UnlabeledValueArg<std::string> mount_point{
+        "mount_point", "Mount point to check", true, "", "mount_point", cmdline()};
+
+public:
+    const char* long_name() const noexcept override { return "ismount"; }
+    char short_name() const noexcept override { return 0; }
+    const char* help_message() const noexcept override
+    {
+        return "Check if the given path is a securefs mount point";
+    }
+
+    int execute() override { return is_mounted_by_fuse(mount_point.getValue()) ? 0 : 1; }
+};
+
+class UnmountCommand : public CommandBase
+{
+private:
+    TCLAP::UnlabeledValueArg<std::string> mount_point{
+        "mount_point", "Mount point to unmount", true, "", "mount_point", cmdline()};
+
+public:
+    const char* long_name() const noexcept override { return "unmount"; }
+    char short_name() const noexcept override { return 'u'; }
+    const char* help_message() const noexcept override
+    {
+        return "Unmount the given securefs mount point";
+    }
+
+    int execute() override
+    {
+        trigger_unmount_by_fuse(mount_point.getValue());
         return 0;
     }
 };
@@ -1406,12 +1388,15 @@ int commands_main(int argc, const char* const* argv)
     try
     {
         std::ios_base::sync_with_stdio(false);
-        std::unique_ptr<CommandBase> cmds[] = {make_unique<MountCommand>(),
+        std::unique_ptr<CommandBase> cmds[] = {make_unique<MountCommand>(argv[0]),
                                                make_unique<CreateCommand>(),
                                                make_unique<ChangePasswordCommand>(),
                                                make_unique<VersionCommand>(),
                                                make_unique<InfoCommand>(),
                                                make_unique<MigrateLongNameCommand>(),
+                                               make_unique<IsMountCommand>(),
+                                               make_unique<UnmountCommand>(),
+                                               make_unique<ProtoMountCommand>(),
                                                make_unique<DocCommand>()};
 
         const char* const program_name = argv[0];
@@ -1427,6 +1412,10 @@ int commands_main(int argc, const char* const* argv)
 
             for (auto&& command : cmds)
             {
+                if (command->is_hidden())
+                {
+                    continue;
+                }
                 if (command->short_name())
                 {
                     absl::FPrintF(stderr,
